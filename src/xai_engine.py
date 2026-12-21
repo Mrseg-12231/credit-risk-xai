@@ -801,16 +801,228 @@ class CreditRiskEngine:
         except Exception as e:
             return None, f"Không kết nối được API mở ({e})"
 
+    def _query_dataset_from_text(
+        self, msg_l: str, model_name: str
+    ) -> Optional[Tuple[str, List[int]]]:
+        """Truy vấn trực tiếp trên bộ dữ liệu 1.000 hồ sơ và dự đoán của mô hình."""
+        is_list_query = any(
+            k in msg_l
+            for k in [
+                "danh sách", "hồ sơ nào", "những hồ sơ", "các hồ sơ", "liệt kê",
+                "tìm hồ sơ", "bao nhiêu hồ sơ", "có mấy", "top ", "thống kê",
+                "tỷ lệ nợ xấu", "tỷ lệ rủi ro", "cao nhất", "thấp nhất", "lớn nhất",
+            ]
+        )
+        # Tránh bắt nhầm câu hỏi về chính hồ sơ đang mở ("hồ sơ này", "hiện tại")
+        if not is_list_query or any(k in msg_l for k in ["hồ sơ này", "hồ sơ hiện tại", "đang xét"]):
+            return None
+
+        work = self.df.copy()
+        pipe = self.fitted_pipelines[model_name]
+        work["prob_bad"] = pipe.predict_proba(self.X)[:, 1]
+        filters_applied = []
+
+        if any(k in msg_l for k in ["nợ xấu", "rủi ro cao", "vỡ nợ", "bị từ chối", "xấu", "bad"]):
+            work = work[work["class"] == "bad"]
+            filters_applied.append("Nhãn thực tế = Nợ xấu (bad)")
+        elif any(k in msg_l for k in ["tín dụng tốt", "an toàn", "được duyệt", "hồ sơ tốt", "good"]):
+            work = work[work["class"] == "good"]
+            filters_applied.append("Nhãn thực tế = Tốt (good)")
+
+        if any(k in msg_l for k in ["đã trả đúng hạn", "trả đúng hạn", "đang trả đúng hạn"]):
+            work = work[work["credit_history"].isin(["existing paid", "all paid", "no credits/all paid"])]
+            filters_applied.append("Lịch sử = Đang/đã trả đúng hạn (existing paid / all paid)")
+        elif any(k in msg_l for k in ["chậm trả", "trễ hạn"]):
+            work = work[work["credit_history"] == "delayed previously"]
+            filters_applied.append("Lịch sử = Từng chậm trả")
+
+        if any(k in msg_l for k in ["tài khoản âm", "số dư âm", "<0"]):
+            work = work[work["checking_status"] == "<0"]
+            filters_applied.append("Tài khoản TT = Số dư âm (<0)")
+        elif any(k in msg_l for k in ["không có tài khoản", "không dùng tài khoản", "no checking"]):
+            work = work[work["checking_status"] == "no checking"]
+            filters_applied.append("Tài khoản TT = Không dùng tài khoản")
+
+        if "mua xe" in msg_l or "xe mới" in msg_l or "xe cũ" in msg_l:
+            work = work[work["purpose"].isin(["new car", "used car"])]
+            filters_applied.append("Mục đích = Mua xe")
+        elif "kinh doanh" in msg_l:
+            work = work[work["purpose"] == "business"]
+            filters_applied.append("Mục đích = Kinh doanh")
+        elif "giáo dục" in msg_l or "học" in msg_l:
+            work = work[work["purpose"] == "education"]
+            filters_applied.append("Mục đích = Giáo dục")
+
+        if "thất nghiệp" in msg_l:
+            work = work[work["employment"] == "unemployed"]
+            filters_applied.append("Việc làm = Thất nghiệp")
+        if "bảo lãnh" in msg_l:
+            work = work[work["other_parties"] == "guarantor"]
+            filters_applied.append("Có người bảo lãnh")
+
+        # Bộ lọc số: vay trên X / dưới X / thời hạn trên X tháng / tuổi dưới X
+        amt_gt = re.search(r"(?:vay|số tiền)[^\d]{0,12}(?:trên|lớn hơn|>)[^\d]{0,6}(\d[\d.,]*)", msg_l)
+        if amt_gt:
+            v = float(amt_gt.group(1).replace(".", "").replace(",", ""))
+            work = work[work["credit_amount"] > v]
+            filters_applied.append(f"Số tiền vay > {int(v):,} DM")
+        amt_lt = re.search(r"(?:vay|số tiền)[^\d]{0,12}(?:dưới|nhỏ hơn|<)[^\d]{0,6}(\d[\d.,]*)", msg_l)
+        if amt_lt:
+            v = float(amt_lt.group(1).replace(".", "").replace(",", ""))
+            work = work[work["credit_amount"] < v]
+            filters_applied.append(f"Số tiền vay < {int(v):,} DM")
+
+        dur_gt = re.search(r"(?:thời hạn|kỳ hạn)[^\d]{0,12}(?:trên|lớn hơn|>)[^\d]{0,6}(\d+)", msg_l)
+        if dur_gt:
+            v = float(dur_gt.group(1))
+            work = work[work["duration"] > v]
+            filters_applied.append(f"Thời hạn > {int(v)} tháng")
+
+        age_lt = re.search(r"tuổi[^\d]{0,10}(?:dưới|<)[^\d]{0,5}(\d+)", msg_l)
+        if age_lt:
+            v = float(age_lt.group(1))
+            work = work[work["age"] < v]
+            filters_applied.append(f"Tuổi < {int(v)}")
+
+        if len(work) == 0:
+            return "Không tìm thấy hồ sơ nào thỏa mãn đồng thời các điều kiện bạn nêu trong 1.000 hồ sơ.", []
+
+        if "lớn nhất" in msg_l or "vay nhiều" in msg_l:
+            work = work.sort_values("credit_amount", ascending=False)
+        elif (
+            "thấp nhất" in msg_l
+            or "an toàn" in msg_l
+            or "tín dụng tốt" in msg_l
+            or (
+                any(k in msg_l for k in ["đã trả đúng hạn", "trả đúng hạn", "đang trả đúng hạn"])
+                and not any(k in msg_l for k in ["nợ xấu", "rủi ro", "cao nhất", "bad"])
+            )
+        ):
+            work = work.sort_values("prob_bad", ascending=True)
+        else:
+            work = work.sort_values("prob_bad", ascending=False)
+
+        total_matched = len(work)
+        bad_rate = (work["class"] == "bad").mean() * 100
+        avg_amt = work["credit_amount"].mean()
+        avg_dur = work["duration"].mean()
+
+        filter_desc = " • ".join(filters_applied) if filters_applied else "Toàn bộ tập dữ liệu"
+        lines = [
+            f"**Kết quả truy vấn dữ liệu ({filter_desc}):**",
+            f"- Tìm thấy **{total_matched}/1.000** hồ sơ ({total_matched/10:.1f}%), tỷ lệ nợ xấu thực tế trong nhóm: **{bad_rate:.1f}%**, "
+            f"vay TB **{avg_amt:,.0f} DM** / **{avg_dur:.1f} tháng**.",
+            f"- **Top {min(6, total_matched)} hồ sơ tiêu biểu (theo mô hình {model_name}):**",
+        ]
+
+        quick_ids = []
+        top_rows = work.head(6)
+        for idx, r in top_rows.iterrows():
+            quick_ids.append(int(idx))
+            lbl_vi = "Nợ xấu" if r["class"] == "bad" else "Tốt"
+            hist_vi = VALUE_LABELS_VI["credit_history"].get(str(r["credit_history"]), str(r["credit_history"]))
+            lines.append(
+                f"  • **#{idx}** | P(bad)=`{r['prob_bad']:.1%}` | Thực tế: *{lbl_vi}* | "
+                f"Vay `{int(r['credit_amount']):,} DM` ({int(r['duration'])} tháng) | TK: `{r['checking_status']}` | {hist_vi}"
+            )
+        lines.append("\n👉 *Bấm vào mã `#ID` bên dưới (hoặc gõ `xem #ID`) để mở chi tiết SHAP/LIME của hồ sơ đó.*")
+        return "\n".join(lines), quick_ids
+
+    def _explain_feature_insight(self, msg_l: str) -> Optional[str]:
+        """Trả lời sâu khi người dùng hỏi về ảnh hưởng của một đặc trưng cụ thể."""
+        if "mục đích" in msg_l or "purpose" in msg_l:
+            grp = (
+                self.df.groupby("purpose")["class"]
+                .agg(total="count", bad_rate=lambda s: (s == "bad").mean() * 100)
+                .sort_values("bad_rate", ascending=False)
+            )
+            top_bad = ", ".join(
+                f"**{VALUE_LABELS_VI['purpose'].get(k, k)}** (`{r['bad_rate']:.1f}%`, {int(r['total'])} hồ sơ)"
+                for k, r in grp.head(3).iterrows()
+            )
+            low_bad = ", ".join(
+                f"**{VALUE_LABELS_VI['purpose'].get(k, k)}** (`{r['bad_rate']:.1f}%`, {int(r['total'])} hồ sơ)"
+                for k, r in grp.tail(3).iterrows()
+            )
+            return (
+                "**Phân tích rủi ro theo Mục đích vay (`purpose`) trên 1.000 hồ sơ:**\n"
+                f"- Nhóm tỷ lệ nợ xấu **cao nhất**: {top_bad}.\n"
+                f"- Nhóm tỷ lệ nợ xấu **thấp nhất**: {low_bad}."
+            )
+
+        if any(k in msg_l for k in ["tài khoản thanh toán", "tài khoản vãng lai", "checking"]):
+            grp = (
+                self.df.groupby("checking_status")["class"]
+                .agg(total="count", bad_rate=lambda s: (s == "bad").mean() * 100)
+                .sort_values("bad_rate", ascending=False)
+            )
+            rows = [
+                f"  • **{VALUE_LABELS_VI['checking_status'].get(k, k)}**: nợ xấu `{r['bad_rate']:.1f}%` ({int(r['total'])} hồ sơ)"
+                for k, r in grp.iterrows()
+            ]
+            return "**Ảnh hưởng của Tài khoản thanh toán (`checking_status` — yếu tố số 1 trong mô hình):**\n" + "\n".join(rows)
+
+        if any(k in msg_l for k in ["thời hạn", "kỳ hạn", "duration", "tuổi", "age", "số tiền vay"]):
+            good_df = self.df[self.df["class"] == "good"]
+            bad_df = self.df[self.df["class"] == "bad"]
+            return (
+                "**So sánh các biến số chính giữa nhóm Tín dụng Tốt và Nợ xấu (1.000 hồ sơ):**\n"
+                f"- **Thời hạn vay (`duration`):** Nhóm tốt TB `{good_df['duration'].mean():.1f} tháng` vs nhóm nợ xấu TB **`{bad_df['duration'].mean():.1f} tháng`** (càng dài rủi ro càng cao).\n"
+                f"- **Số tiền vay (`credit_amount`):** Nhóm tốt TB `{good_df['credit_amount'].mean():,.0f} DM` vs nhóm nợ xấu TB **`{bad_df['credit_amount'].mean():,.0f} DM`**.\n"
+                f"- **Tuổi khách hàng (`age`):** Nhóm tốt TB `{good_df['age'].mean():.1f} tuổi` vs nhóm nợ xấu TB `{bad_df['age'].mean():.1f} tuổi`."
+            )
+        return None
+
     def _local_chat_reply(
         self, msg_l: str, base_res: Dict[str, Any], model_name: str
-    ) -> str:
-        """Bộ trả lời XAI nội bộ (dùng khi offline hoặc fallback khi API ngoài hết hạn mức)."""
+    ) -> Tuple[str, List[int]]:
+        """Bộ trả lời XAI nội bộ thông minh: truy vấn dữ liệu, phân tích toàn cục và giải thích cục bộ."""
+        # 1. Truy vấn danh sách / thống kê trên tập 1.000 hồ sơ
+        ds_ans = self._query_dataset_from_text(msg_l, model_name)
+        if ds_ans is not None:
+            return ds_ans
+
+        # 2. Yếu tố ảnh hưởng mạnh nhất (Global XAI) — bắt linh hoạt mọi cách hỏi tiếng Việt
+        asks_global_factors = (
+            any(k in msg_l for k in ["quan trọng nhất", "ảnh hưởng mạnh", "tác động mạnh", "chi phối", "toàn cục", "global", "permutation", "odds"])
+            or (
+                any(k in msg_l for k in ["yếu tố", "đặc trưng", "tiêu chí", "biến nào"])
+                and any(k in msg_l for k in ["ảnh hưởng", "tác động", "quan trọng", "mạnh", "chính", "gây rủi ro", "quyết định"])
+            )
+        )
+        if asks_global_factors and "hồ sơ này" not in msg_l:
+            top_perm = "\n".join(
+                f"  {i}. **{p['label_vi']}** (`{p['feature']}`): giảm ROC-AUC `{p['importance']:.4f}`"
+                for i, p in enumerate(self.perm_table[:5], 1)
+            )
+            chk_bad = (self.df[self.df["checking_status"] == "<0"]["class"] == "bad").mean() * 100
+            chk_no = (self.df[self.df["checking_status"] == "no checking"]["class"] == "bad").mean() * 100
+            dur_bad = self.df[self.df["class"] == "bad"]["duration"].mean()
+            dur_good = self.df[self.df["class"] == "good"]["duration"].mean()
+            return (
+                "**Những yếu tố ảnh hưởng mạnh nhất đến rủi ro tín dụng (Global XAI trên 1.000 hồ sơ):**\n"
+                f"- **Xếp hạng theo Permutation Importance (mức giảm ROC-AUC khi xáo trộn biến):**\n{top_perm}\n"
+                "- **Ý nghĩa thực tế từ dữ liệu & Logistic Odds Ratio:**\n"
+                f"  • **Tài khoản thanh toán (`checking_status`)** mạnh nhất: nhóm số dư âm `<0` có tỷ lệ nợ xấu **`{chk_bad:.1f}%`** (OR=`1.86`), trong khi `no checking` chỉ **`{chk_no:.1f}%`** (OR=`0.37`).\n"
+                f"  • **Thời hạn vay (`duration`) & Khoản vay (`credit_amount`)**: nhóm nợ xấu vay trung bình **`{dur_bad:.1f} tháng`** so với `{dur_good:.1f} tháng` ở nhóm tốt.\n"
+                "  • **Mục đích học tập (`purpose_education`, OR=`2.61`)** và **Tiết kiệm `<100` (OR=`1.79`)** làm tăng mạnh xác suất rủi ro.",
+                [],
+            )
+
+        # 3. Hỏi chi tiết theo từng đặc trưng (mục đích vay, tuổi, tài khoản...)
+        if any(k in msg_l for k in ["ảnh hưởng", "tác động", "thế nào", "rủi ro nhất", "quan trọng không"]) and "hồ sơ này" not in msg_l:
+            feat_ans = self._explain_feature_insight(msg_l)
+            if feat_ans:
+                return feat_ans, []
+
+        # 4. Đề xuất cải thiện hồ sơ hiện tại (Counterfactual)
         if any(k in msg_l for k in ["làm sao", "cách nào", "cải thiện", "được duyệt", "gợi ý", "khắc phục", "what-if", "what if"]):
             wf = base_res["what_if"]
             if not wf:
                 return (
                     f"Hồ sơ hiện tại đã có xác suất rủi ro thấp (**{base_res['prob_bad']:.1%}**, "
-                    f"khuyến nghị: **{base_res['decision']}**) nên không cần điều chỉnh thêm."
+                    f"khuyến nghị: **{base_res['decision']}**) nên không cần điều chỉnh thêm.",
+                    [],
                 )
             lines = [
                 f"Để giảm rủi ro từ **{base_res['prob_bad']:.1%}** (mô hình **{model_name}**), dưới đây là các phương án What-If hiệu quả nhất:"
@@ -821,8 +1033,9 @@ class CreditRiskEngine:
                     f"{idx}. **{item['action']}** → P(bad) còn **{item['new_prob_bad']:.1%}** "
                     f"(giảm {abs(item['delta']*100):.1f}%){flip}"
                 )
-            return "\n".join(lines)
+            return "\n".join(lines), []
 
+        # 5. So sánh SHAP vs LIME
         if any(k in msg_l for k in ["shap", "lime", "khác nhau", "xai là gì", "khớp"]):
             top_shap = base_res["shap_features"][:3]
             top_lime = base_res["lime_features"][:3]
@@ -840,10 +1053,11 @@ class CreditRiskEngine:
                 f"Top 3 yếu tố theo SHAP: {shap_txt}.\n"
                 f"- **LIME (Local Surrogate):** Xấp xỉ mô hình bằng hồi quy tuyến tính cục bộ quanh lân cận hồ sơ. "
                 f"Top 3 điều kiện theo LIME: {lime_txt}.\n"
-                f"👉 Khi cả SHAP và LIME cùng chỉ ra chung nhóm nguyên nhân (ví dụ tài khoản thanh toán, thời hạn vay, số tiền vay), "
-                f"độ tin cậy của lời giải thích cho khách hàng rất cao."
+                f"👉 Khi cả SHAP và LIME cùng chỉ ra chung nhóm nguyên nhân, độ tin cậy của lời giải thích cho khách hàng rất cao.",
+                [],
             )
 
+        # 6. So sánh các mô hình
         if any(k in msg_l for k in ["so sánh", "mô hình nào", "tốt nhất", "hiệu năng", "roc", "auc", "accuracy"]):
             lines = ["**Kết quả đánh giá 4 mô hình trên bộ German Credit (800 train / 200 test):**"]
             for r in self.results_df.to_dict(orient="records"):
@@ -855,21 +1069,10 @@ class CreditRiskEngine:
                 "\n💡 *Nhận xét:* **Logistic Regression** đạt Test ROC-AUC cao nhất (`0.8058`) và giải thích trực tiếp qua Odds Ratio; "
                 "**Random Forest** (`0.7927`) và **XGBoost** (`0.7902`) ổn định nhất trên Cross-Validation và được giải thích bằng SHAP/LIME."
             )
-            return "\n".join(lines)
+            return "\n".join(lines), []
 
-        if any(k in msg_l for k in ["quan trọng nhất", "toàn cục", "global", "permutation", "odds"]):
-            top_perm = ", ".join(
-                f"**{p['label_vi']}** (`-{p['importance']:.4f}` AUC)"
-                for p in self.perm_table[:4]
-            )
-            return (
-                f"**Phân tích Toàn cục (Global XAI trên tập kiểm tra):**\n"
-                f"- Theo **Permutation Importance**, 4 yếu tố ảnh hưởng mạnh nhất đến độ chính xác mô hình là: {top_perm}.\n"
-                f"- Theo **Logistic Regression Odds Ratio**, các yếu tố làm tăng mạnh tỷ lệ vỡ nợ gồm `purpose_education` (OR=`2.61`), "
-                f"`checking_status_<0` (OR=`1.86`), và `savings_status_<100` (OR=`1.79`); trong khi `checking_status_no checking` (OR=`0.37`) giúp giảm mạnh rủi ro."
-            )
-
-        if any(k in msg_l for k in ["tại sao", "vì sao", "nguyên nhân", "giải thích", "từ chối", "duyệt", "phân tích", "hồ sơ", "kết quả", "điểm"]):
+        # 7. Giải thích hồ sơ hiện tại (chỉ kích hoạt khi hỏi rõ về hồ sơ đang mở / tại sao / vì sao)
+        if any(k in msg_l for k in ["tại sao", "vì sao", "nguyên nhân", "giải thích", "hồ sơ này", "hiện tại", "đánh giá như vậy", "bị từ chối", "được duyệt", "phân tích"]):
             up_lines = [
                 f"  • **{d['label_vi']}** = `{d['value_vi']}` (SHAP `{d['shap_value']:+.4f}`)"
                 for d in base_res["risk_up"]
@@ -888,17 +1091,17 @@ class CreditRiskEngine:
                 f"**Giải thích chi tiết hồ sơ hiện tại ({model_name}):**\n"
                 f"- **Kết luận:** {base_res['decision']} — Xác suất vỡ nợ **{base_res['prob_bad']:.2%}** (Điểm tín dụng **{base_res['credit_score']}/850**, mức nền `{base_res['base_prob']:.1%}`).\n"
                 f"- **Các yếu tố làm TĂNG rủi ro (SHAP dương):**\n" + "\n".join(up_lines) + "\n"
-                f"- **Các yếu tố giúp GIẢM rủi ro (SHAP âm):**\n" + "\n".join(down_lines) + lime_note
+                f"- **Các yếu tố giúp GIẢM rủi ro (SHAP âm):**\n" + "\n".join(down_lines) + lime_note,
+                [],
             )
 
         return (
-            f"Xin chào! Tôi là **Trợ lý Chatbot XAI** đang theo dõi hồ sơ hiện tại (mô hình **{model_name}**, "
-            f"P(bad) = **{base_res['prob_bad']:.2%}**, khuyến nghị: **{base_res['decision']}**).\n\n"
-            f"Bạn có thể hỏi tôi bằng tiếng Việt tự nhiên, ví dụ:\n"
-            f"- *\"Tại sao hồ sơ này bị từ chối/duyệt?\"*\n"
-            f"- *\"Làm sao để cải thiện hồ sơ này?\"*\n"
-            f"- *\"Nếu giảm thời hạn xuống 12 tháng và vay 3000 thì sao?\"*\n"
-            f"- *\"SHAP và LIME có khớp nhau không?\"* hoặc *\"So sánh 4 mô hình?\"*"
+            f"Tôi chưa nhận diện đúng câu hỏi cụ thể của bạn, nhưng có thể trả lời chính xác theo dữ liệu thật cho các nhóm câu hỏi sau "
+            f"(đang xét mô hình **{model_name}**, hồ sơ hiện tại P(bad)=**{base_res['prob_bad']:.2%}**):\n"
+            f"- **Truy vấn dữ liệu:** *\"Danh sách các hồ sơ nợ xấu\"*, *\"Hồ sơ nào đã trả đúng hạn\"*, *\"Bao nhiêu hồ sơ vay trên 10000\"*, *\"Xem #832\"*\n"
+            f"- **Phân tích toàn cục:** *\"Những yếu tố nào ảnh hưởng mạnh nhất đến rủi ro tín dụng?\"*, *\"Mục đích vay nào rủi ro nhất?\"*\n"
+            f"- **Giải thích & What-If hồ sơ hiện tại:** *\"Tại sao hồ sơ này bị từ chối?\"*, *\"Nếu giảm thời hạn xuống 12 tháng?\"*",
+            [],
         )
 
     def chat_explain(
@@ -932,9 +1135,10 @@ class CreditRiskEngine:
         base_res = self.predict_and_explain(applicant, model_name=model_name, include_lime=True)
         suggestions = [
             "Tại sao hồ sơ này được đánh giá như vậy?",
-            "Làm sao để cải thiện hồ sơ này?",
+            "Danh sách các hồ sơ nợ xấu",
+            "Hồ sơ nào đã trả đúng hạn?",
+            "Những yếu tố nào ảnh hưởng mạnh nhất đến rủi ro?",
             "Nếu giảm thời hạn xuống 12 tháng thì sao?",
-            "SHAP và LIME giải thích có khớp nhau không?",
             "So sánh hiệu năng 4 mô hình?",
         ]
 
@@ -983,6 +1187,19 @@ class CreditRiskEngine:
                 "source": "Local Sample Loader",
             }
 
+        # Ưu tiên xử lý trực tiếp truy vấn dữ liệu (tránh bịa số liệu) và lệnh What-If
+        ds_direct = self._query_dataset_from_text(msg_l, model_name)
+        if ds_direct is not None:
+            ds_reply, quick_ids = ds_direct
+            return {
+                "reply": ds_reply,
+                "suggestions": suggestions,
+                "quick_ids": quick_ids,
+                "switched_model": switched_model,
+                "loaded_sample": loaded_sample,
+                "source": "Truy vấn Dữ liệu & Mô hình",
+            }
+
         # Thử gọi API mở (xAI Grok / OpenRouter / Groq / Ollama) nếu đã bật và có key
         api_reply, api_err = self._call_open_llm_api(msg, base_res, applicant, model_name)
         if api_reply:
@@ -995,11 +1212,12 @@ class CreditRiskEngine:
             }
 
         # Fallback về bộ giải thích nội bộ nếu không dùng API ngoài hoặc API gặp lỗi (vd 403 hết credit)
-        local_reply = self._local_chat_reply(msg_l, base_res, model_name)
+        local_reply, quick_ids = self._local_chat_reply(msg_l, base_res, model_name)
 
         return {
             "reply": local_reply,
             "suggestions": suggestions,
+            "quick_ids": quick_ids,
             "switched_model": switched_model,
             "loaded_sample": loaded_sample,
             "api_notice": api_err,

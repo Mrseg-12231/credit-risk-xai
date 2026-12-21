@@ -573,6 +573,24 @@ function addChatBubble(role, text, extra = {}) {
     div.appendChild(srcTag);
   }
 
+  if (extra.quick_ids && extra.quick_ids.length) {
+    const idRow = document.createElement("div");
+    idRow.style.display = "flex";
+    idRow.style.flexWrap = "wrap";
+    idRow.style.gap = "6px";
+    idRow.style.marginTop = "8px";
+    extra.quick_ids.forEach((id) => {
+      const idBtn = document.createElement("button");
+      idBtn.type = "button";
+      idBtn.className = "chat-apply-btn";
+      idBtn.style.marginTop = "0";
+      idBtn.textContent = `Xem #${id}`;
+      idBtn.addEventListener("click", () => sendChatMessage(`xem #${id}`));
+      idRow.appendChild(idBtn);
+    });
+    div.appendChild(idRow);
+  }
+
   if (extra.proposed_data) {
     const applyBtn = document.createElement("button");
     applyBtn.type = "button";
@@ -637,6 +655,7 @@ async function sendChatMessage(text) {
 
     addChatBubble("bot", res.reply, {
       proposed_data: res.proposed_data,
+      quick_ids: res.quick_ids,
       source: res.source,
       api_notice: res.api_notice,
     });
@@ -722,10 +741,11 @@ function initChatWelcome() {
     "Xin chào! Tôi là **Trợ lý Chatbot XAI**. Hãy chọn câu hỏi gợi ý bên dưới hoặc nhập câu hỏi bất kỳ để phân tích **SHAP**, **LIME** và mô phỏng **What-If** trên hồ sơ hiện tại."
   );
   renderChatSuggestions([
-    "Tại sao hồ sơ này bị đánh giá như vậy?",
-    "Làm sao để cải thiện hồ sơ này?",
+    "Tại sao hồ sơ này được đánh giá như vậy?",
+    "Danh sách các hồ sơ nợ xấu",
+    "Hồ sơ nào đã trả đúng hạn?",
+    "Những yếu tố nào ảnh hưởng mạnh nhất đến rủi ro?",
     "Nếu giảm thời hạn xuống 12 tháng thì sao?",
-    "SHAP và LIME giải thích có khớp nhau không?",
     "So sánh hiệu năng 4 mô hình?",
   ]);
 }
