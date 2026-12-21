@@ -219,13 +219,48 @@ function syncSlidersFromForm() {
   }
 }
 
-function fillFormWithData(data) {
+function fillProfileData(profile) {
+  const p = profile || {};
+  const setVal = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.value = v || "";
+  };
+  setVal("profCode", p.application_code || "HS-NEW");
+  setVal("profName", p.full_name || "Khách hàng mới");
+  setVal("profCccd", p.cccd || "");
+  setVal("profPhone", p.phone || "");
+  setVal("profEmail", p.email || "");
+  setVal("profAddress", p.address || "");
+  setVal("profDate", p.submitted_date || "2026-12-21");
+  const badge = document.getElementById("profCodeBadge");
+  if (badge) badge.textContent = p.application_code || "HS-NEW";
+  const ctxName = document.getElementById("chatCtxName");
+  const ctxPhone = document.getElementById("chatCtxPhone");
+  if (ctxName) ctxName.textContent = p.full_name || "Khách hàng mới";
+  if (ctxPhone) ctxPhone.textContent = `${p.phone || "-"} (${p.application_code || "HS"})`;
+}
+
+function readProfileData() {
+  const getVal = (id) => document.getElementById(id)?.value || "";
+  return {
+    application_code: getVal("profCode"),
+    full_name: getVal("profName"),
+    cccd: getVal("profCccd"),
+    phone: getVal("profPhone"),
+    email: getVal("profEmail"),
+    address: getVal("profAddress"),
+    submitted_date: getVal("profDate"),
+  };
+}
+
+function fillFormWithData(data, profile = null) {
   APP_META.fields.forEach((field) => {
     const elem = document.getElementById(`field_${field.name}`);
     if (elem && data[field.name] !== undefined) {
       elem.value = data[field.name];
     }
   });
+  if (profile) fillProfileData(profile);
   syncSlidersFromForm();
 }
 
@@ -449,24 +484,46 @@ function renderBatchTableRows() {
   if (!CURRENT_BATCH) return;
   const tbody = document.querySelector("#batchTable tbody");
   tbody.innerHTML = "";
-  const filtered = CURRENT_BATCH.rows.filter(
-    (r) => CURRENT_BATCH_FILTER === "all" || r.decision === CURRENT_BATCH_FILTER
-  );
+  const query = (document.getElementById("batchSearchInput")?.value || "").trim().toLowerCase();
+  const filtered = CURRENT_BATCH.rows.filter((r) => {
+    const matchDecision = CURRENT_BATCH_FILTER === "all" || r.decision === CURRENT_BATCH_FILTER;
+    if (!matchDecision) return false;
+    if (!query) return true;
+    const hay = `${r.application_code} ${r.full_name} ${r.cccd} ${r.phone} ${r.purpose_vi} #${r.row_id}`.toLowerCase();
+    return hay.includes(query);
+  });
   filtered.forEach((row) => {
     const tr = document.createElement("tr");
+
+    // Mã HS
+    const tdCode = document.createElement("td");
+    tdCode.style.fontWeight = "700";
+    tdCode.textContent = row.application_code || `#${row.row_id}`;
+    tr.appendChild(tdCode);
+
+    // Người nộp (tên + địa chỉ phụ)
+    const tdName = document.createElement("td");
+    tdName.appendChild(Object.assign(document.createElement("div"), { textContent: row.full_name || `KH #${row.row_id}`, style: "font-weight:700; color:#0f172a;" }));
+    tdName.appendChild(Object.assign(document.createElement("div"), { textContent: `${row.age} tuổi • ${row.address || ""}`, style: "font-size:11px; color:#64748b;" }));
+    tr.appendChild(tdName);
+
+    // CCCD / SĐT
+    const tdContact = document.createElement("td");
+    tdContact.appendChild(Object.assign(document.createElement("div"), { textContent: row.cccd || "-" }));
+    tdContact.appendChild(Object.assign(document.createElement("div"), { textContent: row.phone || "-", style: "font-size:11px; color:#64748b;" }));
+    tr.appendChild(tdContact);
+
     [
-      `#${row.row_id}`,
-      row.checking_status,
+      row.purpose_vi || "-",
       `${row.duration} tháng`,
       `${Number(row.credit_amount).toLocaleString()} DM`,
-      row.age,
       `${(row.prob_bad * 100).toFixed(1)}%`,
       row.credit_score,
       row.decision,
       row.actual,
     ].forEach((val, idx) => {
       const td = document.createElement("td");
-      if (idx === 7) {
+      if (idx === 5) {
         const cls = row.prob_bad < 0.35 ? "approved" : row.prob_bad < 0.50 ? "review" : "rejected";
         const pill = document.createElement("span");
         pill.className = `pill pill-${cls}`;
@@ -484,9 +541,9 @@ function renderBatchTableRows() {
     btn.textContent = "Giải thích XAI";
     btn.addEventListener("click", () => {
       document.getElementById("modelSelect").value = CURRENT_BATCH.model;
-      fillFormWithData(row.raw_data);
+      fillFormWithData(row.raw_data, row.profile);
       document.getElementById("sampleActualHint").textContent =
-        `Hồ sơ #${row.row_id} từ danh mục (Thực tế: ${row.actual})`;
+        `${row.application_code} (${row.full_name}) • Thực tế: ${row.actual}`;
       switchTab("tab-scoring");
       runPrediction();
     });
@@ -507,7 +564,11 @@ function renderBatchResult(batch) {
 
 function exportBatchCsv() {
   if (!CURRENT_BATCH || !CURRENT_BATCH.rows.length) return;
-  const headers = ["row_id", "checking_status", "duration", "credit_amount", "age", "prob_bad", "credit_score", "decision", "actual"];
+  const headers = [
+    "application_code", "full_name", "cccd", "phone", "address", "submitted_date",
+    "purpose_vi", "job_vi", "duration", "credit_amount", "age",
+    "prob_bad", "credit_score", "decision", "actual",
+  ];
   const lines = [headers.join(",")];
   CURRENT_BATCH.rows.forEach((r) => {
     lines.push(headers.map((h) => `"${String(r[h] ?? "").replace(/"/g, '""')}"`).join(","));
@@ -635,10 +696,11 @@ async function sendChatMessage(text) {
   try {
     const model = document.getElementById("modelSelect").value;
     const data = readFormData();
+    const profile = readProfileData();
     const resp = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: clean, model, data }),
+      body: JSON.stringify({ message: clean, model, data, profile }),
     });
     const res = await resp.json();
 
@@ -647,9 +709,10 @@ async function sendChatMessage(text) {
       await runPrediction();
     }
     if (res.loaded_sample) {
-      fillFormWithData(res.loaded_sample.data);
+      fillFormWithData(res.loaded_sample.data, res.loaded_sample.profile);
+      const pName = res.loaded_sample.profile?.full_name ? ` — ${res.loaded_sample.profile.full_name}` : "";
       document.getElementById("sampleActualHint").textContent =
-        `Hồ sơ #${res.loaded_sample.index} (Thực tế: ${res.loaded_sample.actual})`;
+        `Hồ sơ #${res.loaded_sample.index}${pName} (Thực tế: ${res.loaded_sample.actual})`;
       await runPrediction();
     }
 
@@ -742,11 +805,11 @@ function initChatWelcome() {
   );
   renderChatSuggestions([
     "Tại sao hồ sơ này được đánh giá như vậy?",
+    "Thông tin người nộp hồ sơ này là ai?",
     "Danh sách các hồ sơ nợ xấu",
     "Hồ sơ nào đã trả đúng hạn?",
     "Những yếu tố nào ảnh hưởng mạnh nhất đến rủi ro?",
-    "Nếu giảm thời hạn xuống 12 tháng thì sao?",
-    "So sánh hiệu năng 4 mô hình?",
+    "Quy trình huấn luyện và lý do dùng XAI?",
   ]);
 }
 
@@ -792,7 +855,7 @@ async function initApp() {
     b.textContent = p.name;
     b.title = p.desc;
     b.addEventListener("click", () => {
-      fillFormWithData(p.data);
+      fillFormWithData(p.data, p.profile);
       document.getElementById("sampleActualHint").textContent = p.desc;
       runPrediction();
     });
@@ -819,9 +882,10 @@ async function initApp() {
   document.getElementById("btnRandomSample").addEventListener("click", async () => {
     const r = await fetch("/api/random-sample");
     const sample = await r.json();
-    fillFormWithData(sample.data);
+    fillFormWithData(sample.data, sample.profile);
+    const pName = sample.profile?.full_name ? ` — ${sample.profile.full_name}` : "";
     document.getElementById("sampleActualHint").textContent =
-      `Mẫu Test #${sample.index} — Thực tế: ${sample.actual}`;
+      `Mẫu Test #${sample.index}${pName} — Thực tế: ${sample.actual}`;
     runPrediction(true);
   });
 
@@ -855,6 +919,7 @@ async function initApp() {
   // Batch Tab
   document.getElementById("btnLoadBatchTest").addEventListener("click", loadBatchTest);
   document.getElementById("batchModelSelect").addEventListener("change", loadBatchTest);
+  document.getElementById("batchSearchInput").addEventListener("input", renderBatchTableRows);
   document.getElementById("btnExportBatchCsv").addEventListener("click", exportBatchCsv);
   document.querySelectorAll("#batchFilters .chip-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -881,7 +946,7 @@ async function initApp() {
   initChatWelcome();
 
   const firstPreset = APP_META.presets[0];
-  fillFormWithData(firstPreset.data);
+  fillFormWithData(firstPreset.data, firstPreset.profile);
   document.getElementById("sampleActualHint").textContent = firstPreset.desc;
   await runPrediction(true);
   await loadBatchTest();

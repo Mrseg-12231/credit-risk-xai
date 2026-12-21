@@ -116,6 +116,34 @@ def _sigmoid(x: float) -> float:
     return float(1.0 / (1.0 + np.exp(-x)))
 
 
+_MALE_SURNAMES = ["Nguyễn", "Trần", "Lê", "Phạm", "Hoàng", "Huỳnh", "Phan", "Vũ", "Đặng", "Bùi", "Đỗ", "Hồ"]
+_MALE_GIVEN = [
+    "Minh Tuấn", "Hoàng Nam", "Văn Hùng", "Đức Anh", "Quốc Bảo", "Gia Huy",
+    "Công Mạnh", "Thanh Tùng", "Trung Kiên", "Ngọc Sơn", "Anh Dũng", "Quang Vinh",
+]
+_FEMALE_GIVEN = [
+    "Thị Lan Anh", "Ngọc Hân", "Minh Thư", "Thanh Thảo", "Phương Linh", "Thu Hà",
+    "Khánh Vy", "Bích Ngọc", "Hoài Thương", "Diệu Linh", "Bảo Châu", "Yến Nhi",
+]
+_ADDRESSES = [
+    "Q. Cầu Giấy, Hà Nội", "Q. Thanh Xuân, Hà Nội", "TP. Thái Nguyên, Thái Nguyên",
+    "Q. 1, TP. Hồ Chí Minh", "Q. Bình Thạnh, TP. Hồ Chí Minh", "Q. Hải Châu, Đà Nẵng",
+    "Q. Ngô Quyền, Hải Phòng", "Q. Ninh Kiều, Cần Thơ", "TP. Biên Hòa, Đồng Nai",
+    "TP. Bắc Ninh, Bắc Ninh",
+]
+
+
+def _ascii_slug(name: str) -> str:
+    trans = str.maketrans(
+        "áàảãạăắằẳẵặâấầẩẫậđéèẻẽẹêếềểễệíìỉĩịóòỏõọôốồổỗộơớờởỡợúùủũụưứừửữựýỳỷỹỵ"
+        "ÁÀẢÃẠĂẮẰẲẴẶÂẤẦẨẪẬĐÉÈẺẼẸÊẾỀỂỄỆÍÌỈĨỊÓÒỎÕỌÔỐỒỔỖỘƠỚỜỞỠỢÚÙỦŨỤƯỨỪỬỮỰÝỲỶỸỴ",
+        "aaaaaaaaaaaaaaaaadeeeeeeeeeeeiiiiiooooooooooooooooouuuuuuuuuuuyyyyy"
+        "AAAAAAAAAAAAAAAAADEEEEEEEEEEEIIIIIOOOOOOOOOOOOOOOOOUUUUUUUUUUUYYYYY",
+    )
+    parts = name.translate(trans).lower().split()
+    return "".join(parts[-2:]) if len(parts) >= 2 else "".join(parts)
+
+
 class CreditRiskEngine:
     """Quản lý mô hình học máy, giải thích SHAP/LIME và mô phỏng What-If."""
 
@@ -154,6 +182,7 @@ class CreditRiskEngine:
         self.feature_names_map: Dict[str, List[str]] = {}
         self._init_explainers()
         self._compute_global_summary()
+        self.applicant_profiles: Dict[int, Dict[str, str]] = self._build_applicant_profiles()
 
         self.llm_api_key: str = ""
         self.llm_base_url: str = "https://api.x.ai/v1"
@@ -250,6 +279,7 @@ class CreditRiskEngine:
 
         self._init_explainers()
         self._compute_global_summary()
+        self.applicant_profiles = self._build_applicant_profiles()
         return {
             "status": "ok",
             "source": "OpenML Open Data API (dataset: credit-g, v1)",
@@ -278,6 +308,41 @@ class CreditRiskEngine:
                 mode="classification",
                 random_state=RANDOM_STATE,
             )
+
+    def _build_applicant_profiles(self) -> Dict[int, Dict[str, str]]:
+        """Tạo hồ sơ định danh khách hàng đồng bộ theo row_id (chỉ hiển thị nghiệp vụ, không đưa vào ML)."""
+        profiles: Dict[int, Dict[str, str]] = {}
+        rng = np.random.default_rng(RANDOM_STATE)
+        for idx in self.df.index:
+            row = self.df.loc[idx]
+            is_female = "female" in str(row["personal_status"]).lower()
+            surname = _MALE_SURNAMES[int(rng.integers(0, len(_MALE_SURNAMES)))]
+            given = (
+                _FEMALE_GIVEN[int(rng.integers(0, len(_FEMALE_GIVEN)))]
+                if is_female
+                else _MALE_GIVEN[int(rng.integers(0, len(_MALE_GIVEN)))]
+            )
+            full_name = f"{surname} {given}"
+            birth_year = max(1950, min(2007, 2026 - int(row["age"])))
+            prov = f"{int(rng.integers(1, 96)):02d}"
+            g_digit = ("2" if is_female else "1") if birth_year < 2000 else ("4" if is_female else "3")
+            cccd = f"{prov}{g_digit}{birth_year % 100:02d}{int(idx):04d}{int(rng.integers(10, 99))}"
+            phone_prefix = ["091", "098", "090", "038", "086", "093"][int(idx) % 6]
+            phone = f"{phone_prefix}{int(rng.integers(100, 999))}{int(idx):04d}"[:10]
+            email = f"{_ascii_slug(full_name)}.{int(idx)}@gmail.com"
+            address = _ADDRESSES[int(rng.integers(0, len(_ADDRESSES)))]
+            month = int(rng.integers(8, 13))
+            day = int(rng.integers(1, 28))
+            profiles[int(idx)] = {
+                "application_code": f"HS-{int(idx):04d}",
+                "full_name": full_name,
+                "cccd": cccd,
+                "phone": phone,
+                "email": email,
+                "address": address,
+                "submitted_date": f"2026-{month:02d}-{day:02d}",
+            }
+        return profiles
 
     def _compute_global_summary(self):
         """Tính bảng đặc trưng quan trọng và luật cây để hiển thị trên tab Global XAI."""
@@ -572,20 +637,23 @@ class CreditRiskEngine:
             {
                 "id": "high_risk",
                 "name": f"Hồ sơ Rủi ro Cao (#{self.X_test.index[hi_pos]})",
-                "desc": f"Thực tế: Nợ xấu (bad) | Xác suất RF: {probs[hi_pos]:.1%}",
+                "desc": f"Khách hàng: {self.applicant_profiles[int(self.X_test.index[hi_pos])]['full_name']} • Thực tế: Nợ xấu | RF: {probs[hi_pos]:.1%}",
                 "data": row_to_dict(hi_pos),
+                "profile": self.applicant_profiles[int(self.X_test.index[hi_pos])],
             },
             {
                 "id": "medium_risk",
                 "name": f"Hồ sơ Cần Thẩm định (#{self.X_test.index[mid_pos]})",
-                "desc": f"Vùng ranh giới | Xác suất RF: {probs[mid_pos]:.1%}",
+                "desc": f"Khách hàng: {self.applicant_profiles[int(self.X_test.index[mid_pos])]['full_name']} • Vùng ranh giới | RF: {probs[mid_pos]:.1%}",
                 "data": row_to_dict(mid_pos),
+                "profile": self.applicant_profiles[int(self.X_test.index[mid_pos])],
             },
             {
                 "id": "low_risk",
                 "name": f"Hồ sơ An toàn (#{self.X_test.index[lo_pos]})",
-                "desc": f"Thực tế: Tốt (good) | Xác suất RF: {probs[lo_pos]:.1%}",
+                "desc": f"Khách hàng: {self.applicant_profiles[int(self.X_test.index[lo_pos])]['full_name']} • Thực tế: Tốt | RF: {probs[lo_pos]:.1%}",
                 "data": row_to_dict(lo_pos),
+                "profile": self.applicant_profiles[int(self.X_test.index[lo_pos])],
             },
         ]
 
@@ -638,19 +706,21 @@ class CreditRiskEngine:
         }
 
     def get_random_test_sample(self) -> Dict[str, Any]:
-        """Lấy ngẫu nhiên 1 hồ sơ từ tập kiểm tra kèm nhãn thực tế."""
+        """Lấy ngẫu nhiên 1 hồ sơ từ tập kiểm tra kèm thông tin người nộp và nhãn thực tế."""
         pos = int(np.random.randint(0, len(self.X_test)))
+        idx = int(self.X_test.index[pos])
         r = self.X_test.iloc[pos].to_dict()
         for k in self.num_cols:
             r[k] = float(r[k])
         return {
-            "index": int(self.X_test.index[pos]),
+            "index": idx,
             "actual": "Rủi ro (bad)" if self.y_test.iloc[pos] == 1 else "Tốt (good)",
             "data": r,
+            "profile": self.applicant_profiles.get(idx, {}),
         }
 
     def score_batch_df(self, df_in: pd.DataFrame, model_name: str = None, limit: int = 50) -> Dict[str, Any]:
-        """Chấm điểm hàng loạt hồ sơ từ DataFrame (tập Test hoặc CSV người dùng tải lên)."""
+        """Chấm điểm hàng loạt hồ sơ kèm thông tin người nộp từ DataFrame."""
         if not model_name or model_name not in self.fitted_pipelines:
             model_name = self.default_model
 
@@ -670,9 +740,30 @@ class CreditRiskEngine:
             p = float(probs[i])
             decision = "Phê duyệt" if p < 0.35 else ("Thẩm định" if p < 0.50 else "Từ chối")
             row_dict = X_sub.iloc[i].to_dict()
+            rid = int(X_sub.index[i])
+            prof = self.applicant_profiles.get(
+                rid,
+                {
+                    "application_code": f"HS-{rid:04d}",
+                    "full_name": str(work_df.iloc[i].get("full_name", f"Khách hàng #{rid}")),
+                    "cccd": str(work_df.iloc[i].get("cccd", "-")),
+                    "phone": str(work_df.iloc[i].get("phone", "-")),
+                    "email": str(work_df.iloc[i].get("email", "-")),
+                    "address": str(work_df.iloc[i].get("address", "-")),
+                    "submitted_date": str(work_df.iloc[i].get("submitted_date", "2026-12-01")),
+                },
+            )
             rows.append(
                 {
-                    "row_id": int(X_sub.index[i]),
+                    "row_id": rid,
+                    "application_code": prof["application_code"],
+                    "full_name": prof["full_name"],
+                    "cccd": prof["cccd"],
+                    "phone": prof["phone"],
+                    "address": prof["address"],
+                    "submitted_date": prof["submitted_date"],
+                    "purpose_vi": VALUE_LABELS_VI["purpose"].get(str(row_dict["purpose"]), str(row_dict["purpose"])),
+                    "job_vi": VALUE_LABELS_VI["job"].get(str(row_dict["job"]), str(row_dict["job"])),
                     "checking_status": str(row_dict["checking_status"]),
                     "duration": float(row_dict["duration"]),
                     "credit_amount": float(row_dict["credit_amount"]),
@@ -682,6 +773,7 @@ class CreditRiskEngine:
                     "decision": decision,
                     "actual": actual_col[i] if actual_col is not None else "-",
                     "raw_data": row_dict,
+                    "profile": prof,
                 }
             )
 
@@ -918,14 +1010,21 @@ class CreditRiskEngine:
         quick_ids = []
         top_rows = work.head(6)
         for idx, r in top_rows.iterrows():
-            quick_ids.append(int(idx))
+            rid = int(idx)
+            quick_ids.append(rid)
+            prof = self.applicant_profiles.get(rid, {})
+            name_str = prof.get("full_name", f"KH #{rid}")
+            cccd_str = prof.get("cccd", "-")
+            phone_str = prof.get("phone", "-")
             lbl_vi = "Nợ xấu" if r["class"] == "bad" else "Tốt"
-            hist_vi = VALUE_LABELS_VI["credit_history"].get(str(r["credit_history"]), str(r["credit_history"]))
+            decision_vi = "Phê duyệt" if r["prob_bad"] < 0.35 else ("Thẩm định" if r["prob_bad"] < 0.50 else "Từ chối")
+            purp_vi = VALUE_LABELS_VI["purpose"].get(str(r["purpose"]), str(r["purpose"]))
             lines.append(
-                f"  • **#{idx}** | P(bad)=`{r['prob_bad']:.1%}` | Thực tế: *{lbl_vi}* | "
-                f"Vay `{int(r['credit_amount']):,} DM` ({int(r['duration'])} tháng) | TK: `{r['checking_status']}` | {hist_vi}"
+                f"  • **#{rid} — {name_str}** (CCCD: `{cccd_str}` | SĐT: `{phone_str}`)\n"
+                f"    Dự đoán: **{decision_vi}** (`P(bad)={r['prob_bad']:.1%}`) | Thực tế: *{lbl_vi}* | "
+                f"Vay `{int(r['credit_amount']):,} DM` ({int(r['duration'])} tháng) | {purp_vi}"
             )
-        lines.append("\n👉 *Bấm vào mã `#ID` bên dưới (hoặc gõ `xem #ID`) để mở chi tiết SHAP/LIME của hồ sơ đó.*")
+        lines.append("\n👉 *Bấm vào mã `#ID` bên dưới (hoặc gõ `xem #ID`) để mở đầy đủ thông tin người nộp & SHAP/LIME.*")
         return "\n".join(lines), quick_ids
 
     def _explain_feature_insight(self, msg_l: str) -> Optional[str]:
@@ -974,9 +1073,57 @@ class CreditRiskEngine:
         return None
 
     def _local_chat_reply(
-        self, msg_l: str, base_res: Dict[str, Any], model_name: str
+        self, msg_l: str, base_res: Dict[str, Any], model_name: str, profile: Optional[Dict[str, Any]] = None
     ) -> Tuple[str, List[int]]:
-        """Bộ trả lời XAI nội bộ thông minh: truy vấn dữ liệu, phân tích toàn cục và giải thích cục bộ."""
+        """Bộ trả lời XAI nội bộ thông minh: truy vấn dữ liệu, kiến thức đề tài và giải thích cục bộ."""
+        # 0. Hỏi thông tin người nộp của hồ sơ hiện tại
+        if any(k in msg_l for k in ["người nộp", "khách hàng này", "chủ hồ sơ", "thông tin cá nhân", "ai nộp", "tên gì", "số điện thoại", "cccd"]):
+            p = profile or {}
+            if p.get("full_name"):
+                return (
+                    f"**Thông tin Người nộp Hồ sơ hiện tại ({p.get('application_code', 'HS')}):**\n"
+                    f"- **Họ và tên:** {p.get('full_name')}\n"
+                    f"- **CCCD/CMND:** `{p.get('cccd', '-')}` | **SĐT:** `{p.get('phone', '-')}`\n"
+                    f"- **Email:** `{p.get('email', '-')}` | **Ngày nộp:** `{p.get('submitted_date', '-')}`\n"
+                    f"- **Địa chỉ:** {p.get('address', '-')}\n"
+                    f"- **Kết quả thẩm định ({model_name}):** **{base_res['decision']}** (`P(bad)={base_res['prob_bad']:.2%}`, Điểm `{base_res['credit_score']}/850`).\n"
+                    f"*(Lưu ý Fairness AI: Thông tin định danh cá nhân chỉ dùng cho nghiệp vụ quản lý, không đưa vào mô hình ML để tránh thiên vị).* ",
+                    [],
+                )
+
+        # 0b. Hỏi kiến thức đề tài / quy trình huấn luyện / lý do dùng XAI & metric (dành cho trả lời bài môn học)
+        if any(k in msg_l for k in ["đề tài", "mục tiêu", "bài toán này", "giới thiệu hệ thống", "tổng quan"]):
+            return (
+                "**Tổng quan Đề tài: Đánh giá Rủi ro Tín dụng bằng Học máy Có khả năng Giải thích (XAI)**\n"
+                "- **Bài toán:** Dự báo xác suất khách hàng vỡ nợ/nợ xấu (`bad = 1`, 30%) so với tín dụng tốt (`good = 0`, 70%) trên bộ chuẩn **Statlog German Credit (`1.000` hồ sơ, `20` đặc trưng)**.\n"
+                "- **Điểm nhấn khoa học:** Giải quyết bài toán đánh đổi giữa mô hình hộp trắng (*Logistic Regression, Decision Tree*) và mô hình hộp đen hiệu năng cao (*Random Forest, XGBoost*) bằng hệ sinh thái **XAI toàn diện**:\n"
+                "  • **Global XAI:** Odds Ratio, Decision Tree Rules, Permutation Importance, Partial Dependence Plot (PDP), SHAP Beeswarm.\n"
+                "  • **Local XAI:** SHAP Waterfall cộng dồn, LIME Local Surrogate và mô phỏng **What-If Counterfactual**.\n"
+                "- **Fairness (Công bằng AI):** Tách riêng thông tin định danh người nộp (Họ tên, CCCD, SĐT, Địa chỉ) khỏi tập đặc trưng huấn luyện.",
+                [],
+            )
+
+        if any(k in msg_l for k in ["quy trình", "huấn luyện", "train", "tiền xử lý", "chia tập", "pipeline"]):
+            return (
+                "**Quy trình Tiền xử lý & Huấn luyện Mô hình trong Hệ thống:**\n"
+                "1. **Nạp & làm sạch dữ liệu:** Tập `german_credit.csv` (`1.000` mẫu, `20` đặc trưng đầu vào, `0` giá trị thiếu), ánh xạ `bad -> 1`, `good -> 0`.\n"
+                "2. **Chia tập phân tầng (`Stratified Split 80/20`):** `800` mẫu Train và `200` mẫu Test giữ nguyên tỷ lệ `70/30`.\n"
+                "3. **Tiền xử lý theo kiến trúc mô hình (`ColumnTransformer`):**\n"
+                "   • Biến phân loại (`13` cột): `OneHotEncoder(handle_unknown='ignore')`.\n"
+                "   • Biến số (`7` cột): `StandardScaler` cho *Logistic Regression*; giữ nguyên đơn vị gốc (`passthrough`) cho các mô hình cây (*Decision Tree, Random Forest, XGBoost*) để luật cây và SHAP/LIME đọc trực tiếp bằng tháng/DM.\n"
+                "4. **Xử lý mất cân bằng lớp:** Dùng `class_weight='balanced'` và `scale_pos_weight = 700/300`.\n"
+                "5. **Đánh giá:** 5-fold Stratified Cross-Validation + Test Set theo `ROC-AUC`, `PR-AUC`, `F1`, `Recall`, `Brier Score`.",
+                [],
+            )
+
+        if any(k in msg_l for k in ["tại sao dùng xai", "vì sao dùng xai", "fairness", "thiên vị", "hộp đen", "bảo mật", "phân biệt", "tại sao dùng roc", "sao không dùng accuracy"]):
+            return (
+                "**Lý do chọn Chỉ số Đánh giá & Học máy Có khả năng Giải thích (XAI):**\n"
+                "- **Vì sao không chỉ nhìn Accuracy?** Dữ liệu mất cân bằng (`70%` tốt / `30%` xấu). Một mô hình đoán tất cả đều tốt vẫn đạt Accuracy `70%` nhưng bỏ sót 100% nợ xấu (`Recall = 0`). Do đó cần **ROC-AUC**, **PR-AUC** và **Recall (Bad)** (Logistic Regression đạt Recall `80.0%`).\n"
+                "- **Vì sao cần XAI trong ngân hàng?** Theo chuẩn quản trị rủi ro tín dụng, nhân viên phải giải thích được *tại sao từ chối* cho khách hàng và kiểm tra xem mô hình có thiên vị theo tuổi tác/giới tính không (Fairness AI).",
+                [],
+            )
+
         # 1. Truy vấn danh sách / thống kê trên tập 1.000 hồ sơ
         ds_ans = self._query_dataset_from_text(msg_l, model_name)
         if ds_ans is not None:
@@ -1105,9 +1252,13 @@ class CreditRiskEngine:
         )
 
     def chat_explain(
-        self, message: str, applicant: Dict[str, Any], model_name: str = None
+        self,
+        message: str,
+        applicant: Dict[str, Any],
+        model_name: str = None,
+        profile: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Xử lý hội thoại Chatbot XAI: kết hợp What-If nội bộ và OpenAI-compatible API (xAI Grok)."""
+        """Xử lý hội thoại Chatbot XAI: kết hợp What-If nội bộ, truy vấn người nộp và API mở."""
         msg = (message or "").strip()
         msg_l = msg.lower()
         if not model_name or model_name not in self.fitted_pipelines:
@@ -1129,17 +1280,36 @@ class CreditRiskEngine:
                 for k in self.num_cols:
                     row[k] = float(row[k])
                 applicant = row
+                profile = self.applicant_profiles.get(req_id, {})
                 actual_lbl = "Rủi ro (bad)" if self.y.loc[req_id] == 1 else "Tốt (good)"
-                loaded_sample = {"index": req_id, "actual": actual_lbl, "data": row}
+                loaded_sample = {
+                    "index": req_id,
+                    "actual": actual_lbl,
+                    "data": row,
+                    "profile": profile,
+                }
+
+        # Tìm hồ sơ theo tên người nộp nếu người dùng nhắc tên khách hàng
+        if loaded_sample is None and any(k in msg_l for k in ["tìm ", "hồ sơ của", "khách hàng ", "xem hồ sơ"]):
+            for rid, prof in self.applicant_profiles.items():
+                if prof["full_name"].lower() in msg_l or prof["cccd"] in msg_l or prof["phone"] in msg_l:
+                    row = self.X.loc[rid].to_dict()
+                    for k in self.num_cols:
+                        row[k] = float(row[k])
+                    applicant = row
+                    profile = prof
+                    actual_lbl = "Rủi ro (bad)" if self.y.loc[rid] == 1 else "Tốt (good)"
+                    loaded_sample = {"index": rid, "actual": actual_lbl, "data": row, "profile": prof}
+                    break
 
         base_res = self.predict_and_explain(applicant, model_name=model_name, include_lime=True)
         suggestions = [
             "Tại sao hồ sơ này được đánh giá như vậy?",
+            "Thông tin người nộp hồ sơ này là ai?",
             "Danh sách các hồ sơ nợ xấu",
             "Hồ sơ nào đã trả đúng hạn?",
             "Những yếu tố nào ảnh hưởng mạnh nhất đến rủi ro?",
-            "Nếu giảm thời hạn xuống 12 tháng thì sao?",
-            "So sánh hiệu năng 4 mô hình?",
+            "Quy trình huấn luyện và lý do dùng XAI?",
         ]
 
         # Ưu tiên xử lý trực tiếp lệnh mô phỏng What-If để trả kèm nút Áp dụng
@@ -1171,10 +1341,12 @@ class CreditRiskEngine:
                 "source": "Local What-If Simulator",
             }
 
-        if loaded_sample and len(msg_l) < 28:
+        if loaded_sample and len(msg_l) < 35:
+            p = loaded_sample.get("profile") or {}
+            who = f" — **{p.get('full_name', '')}** (CCCD `{p.get('cccd', '-')}`, SĐT `{p.get('phone', '-')}`)" if p.get("full_name") else ""
             reply = (
-                f"Đã nạp **Hồ sơ #{loaded_sample['index']}** (Nhãn thực tế: *{loaded_sample['actual']}*) "
-                f"vào hệ thống với mô hình **{model_name}**:\n"
+                f"Đã nạp **Hồ sơ #{loaded_sample['index']}**{who}\n"
+                f"- Nhãn thực tế: *{loaded_sample['actual']}* | Mô hình: **{model_name}**\n"
                 f"- Xác suất vỡ nợ: **{base_res['prob_bad']:.2%}** | Điểm tín dụng: **{base_res['credit_score']}/850**\n"
                 f"- Kết luận: **{base_res['decision']}**.\n"
                 f"Bạn có thể hỏi tiếp: *\"Tại sao hồ sơ này bị đánh giá như vậy?\"*"
@@ -1212,7 +1384,7 @@ class CreditRiskEngine:
             }
 
         # Fallback về bộ giải thích nội bộ nếu không dùng API ngoài hoặc API gặp lỗi (vd 403 hết credit)
-        local_reply, quick_ids = self._local_chat_reply(msg_l, base_res, model_name)
+        local_reply, quick_ids = self._local_chat_reply(msg_l, base_res, model_name, profile=profile)
 
         return {
             "reply": local_reply,

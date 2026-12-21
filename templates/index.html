@@ -92,6 +92,47 @@
             <div class="preset-row" id="presetButtons"></div>
           </div>
 
+          <!-- Applicant Identity Card -->
+          <div class="card applicant-banner-card">
+            <div class="card-head" style="margin-bottom: 10px;">
+              <div>
+                <h3>Thông tin Người nộp Hồ sơ (Định danh Khách hàng)</h3>
+                <p class="card-sub">Hiển thị nghiệp vụ &amp; in phiếu thẩm định — tách khỏi mô hình ML để đảm bảo công bằng AI (Fairness)</p>
+              </div>
+              <span id="profCodeBadge" class="pill pill-info">HS-0832</span>
+            </div>
+            <div class="identity-grid">
+              <div class="form-field">
+                <label for="profCode">Mã hồ sơ</label>
+                <input type="text" id="profCode" value="HS-0832" />
+              </div>
+              <div class="form-field">
+                <label for="profName">Họ và tên người nộp</label>
+                <input type="text" id="profName" placeholder="Nguyễn Văn A" />
+              </div>
+              <div class="form-field">
+                <label for="profCccd">Số CCCD / CMND</label>
+                <input type="text" id="profCccd" placeholder="03809700..." />
+              </div>
+              <div class="form-field">
+                <label for="profPhone">Số điện thoại</label>
+                <input type="text" id="profPhone" placeholder="0912..." />
+              </div>
+              <div class="form-field">
+                <label for="profEmail">Email liên hệ</label>
+                <input type="text" id="profEmail" placeholder="khachhang@gmail.com" />
+              </div>
+              <div class="form-field">
+                <label for="profAddress">Địa chỉ thường trú</label>
+                <input type="text" id="profAddress" placeholder="Hà Nội / TP.HCM..." />
+              </div>
+              <div class="form-field">
+                <label for="profDate">Ngày nộp hồ sơ</label>
+                <input type="text" id="profDate" placeholder="2026-12-01" />
+              </div>
+            </div>
+          </div>
+
           <!-- Row 1: Gauge + Radar + Interactive What-If Sliders -->
           <div class="dash-grid-3">
             <!-- Card A: Gauge & Decision -->
@@ -227,6 +268,8 @@
               <div class="card">
                 <div class="card-head"><h3>Hồ sơ Đang Phân tích</h3></div>
                 <div class="chat-context-kpis">
+                  <div><span>Người nộp</span><strong id="chatCtxName">--</strong></div>
+                  <div><span>SĐT / Mã HS</span><strong id="chatCtxPhone">--</strong></div>
                   <div><span>Mô hình</span><strong id="chatCtxModel">--</strong></div>
                   <div><span>Xác suất P(bad)</span><strong id="chatCtxProb">--</strong></div>
                   <div><span>Điểm tín dụng</span><strong id="chatCtxScore">--</strong></div>
@@ -359,6 +402,7 @@
                 <div class="mini-stat bad"><span>Từ chối (&ge;50%)</span><strong id="batchHigh">--</strong></div>
               </div>
               <div class="filter-pills" id="batchFilters">
+                <input type="text" id="batchSearchInput" class="search-input" placeholder="Tìm theo tên, mã HS, CCCD, SĐT..." />
                 <button type="button" class="chip-btn active" data-filter="all">Tất cả</button>
                 <button type="button" class="chip-btn" data-filter="Phê duyệt">Phê duyệt</button>
                 <button type="button" class="chip-btn" data-filter="Thẩm định">Thẩm định</button>
@@ -370,11 +414,12 @@
               <table class="data-table" id="batchTable">
                 <thead>
                   <tr>
-                    <th>ID</th>
-                    <th>Tài khoản TT</th>
+                    <th>Mã HS</th>
+                    <th>Người nộp hồ sơ</th>
+                    <th>CCCD / SĐT</th>
+                    <th>Mục đích vay</th>
                     <th>Thời hạn</th>
                     <th>Số tiền vay</th>
-                    <th>Tuổi</th>
                     <th>P(bad)</th>
                     <th>Điểm TD</th>
                     <th>Quyết định</th>

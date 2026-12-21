@@ -55,7 +55,8 @@ def api_chat():
     message = payload.get("message", "")
     model_name = payload.get("model", engine.default_model)
     data = payload.get("data", {})
-    result = engine.chat_explain(message, data, model_name=model_name)
+    profile = payload.get("profile")
+    result = engine.chat_explain(message, data, model_name=model_name, profile=profile)
     return jsonify(result)
 
 
