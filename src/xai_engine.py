@@ -324,7 +324,7 @@ class CreditRiskEngine:
             )
             full_name = f"{surname} {given}"
             birth_year = max(1950, min(2007, 2026 - int(row["age"])))
-            prov = f"{int(rng.integers(1, 96)):02d}"
+            prov = f"{int(rng.integers(1, 96)):03d}"
             g_digit = ("2" if is_female else "1") if birth_year < 2000 else ("4" if is_female else "3")
             cccd = f"{prov}{g_digit}{birth_year % 100:02d}{int(idx):04d}{int(rng.integers(10, 99))}"
             phone_prefix = ["091", "098", "090", "038", "086", "093"][int(idx) % 6]
