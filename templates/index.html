@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CreditXAI Studio — Hệ thống Đánh giá Rủi ro Tín dụng Explainable AI</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- SIDEBAR NAVIGATION -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">CreditXAI</div>
+          <div class="brand-sub">Risk Intelligence Studio</div>
+        </div>
+      </div>
+
+      <div class="nav-section-label">KHÔNG GIAN LÀM VIỆC</div>
+      <nav class="sidebar-nav">
+        <button class="nav-item active" data-tab="tab-scoring">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+          <span>Thẩm định &amp; XAI</span>
+        </button>
+        <button class="nav-item" data-tab="tab-chat">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Trợ lý Chatbot XAI</span>
+        </button>
+        <button class="nav-item" data-tab="tab-global">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+          <span>Mô hình &amp; Global XAI</span>
+        </button>
+        <button class="nav-item" data-tab="tab-batch">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg>
+          <span>Danh mục &amp; Batch CSV</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-box">
+          <div class="status-row">
+            <span class="dot-live"></span>
+            <span style="font-weight: 600;">Engine Sẵn sàng</span>
+          </div>
+          <div class="status-meta" id="sidebarDatasetMeta">German Credit • 1.000 hồ sơ</div>
+          <div class="status-meta" id="sidebarApiMeta">API: đang kiểm tra...</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- MAIN CONTENT -->
+    <div class="main-area">
+      <!-- TOP BAR -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="pageTitle">Thẩm định Tín dụng &amp; Giải thích XAI</h1>
+          <span class="crumb-pill" id="sampleActualHint">Đang tải hồ sơ mẫu...</span>
+        </div>
+        <div class="topbar-actions">
+          <div class="model-picker-wrap">
+            <label for="modelSelect">Mô hình:</label>
+            <select id="modelSelect"></select>
+          </div>
+          <button type="button" id="btnRandomSample" class="btn-outline">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
+            Mẫu ngẫu nhiên
+          </button>
+          <button type="button" id="btnOpenQuickChat" class="btn-outline">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            Hỏi Chatbot XAI
+          </button>
+          <button type="button" id="btnPrintReport" class="btn-primary-sm">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+            In Phiếu Thẩm định
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <!-- TAB 1: THẨM ĐỊNH & XAI DASHBOARD -->
+        <section id="tab-scoring" class="tab-panel active">
+          <!-- Preset Bar -->
+          <div class="preset-bar">
+            <span class="preset-label">Hồ sơ mẫu nhanh:</span>
+            <div class="preset-row" id="presetButtons"></div>
+          </div>
+
+          <!-- Row 1: Gauge + Radar + Interactive What-If Sliders -->
+          <div class="dash-grid-3">
+            <!-- Card A: Gauge & Decision -->
+            <div class="card score-card">
+              <div class="card-head">
+                <h3>Điểm Tín dụng &amp; Quyết định</h3>
+                <span id="activeModelTag" class="pill pill-info">Random Forest</span>
+              </div>
+              <div class="gauge-wrap" id="scoreGaugeSvg"></div>
+              <div id="decisionBanner" class="decision-pill approved">
+                <span id="decisionText">Phê duyệt</span>
+                <span id="riskBadge" class="risk-tag">Rủi ro: Thấp</span>
+              </div>
+              <div class="mini-kpis">
+                <div><span>Xác suất vỡ nợ</span><strong id="kpiProbBad">--</strong></div>
+                <div><span>Mức nền E[f(X)]</span><strong id="kpiBase">--</strong></div>
+                <div><span>Độ tin cậy tốt</span><strong id="kpiProbGood">--</strong></div>
+              </div>
+            </div>
+
+            <!-- Card B: Radar Health Profile -->
+            <div class="card">
+              <div class="card-head">
+                <h3>Hồ sơ Sức khỏe Tài chính (5 chiều)</h3>
+                <span class="muted-note">So với TB Tốt / Rủi ro</span>
+              </div>
+              <div class="radar-wrap" id="radarSvgWrap"></div>
+              <div class="radar-legend">
+                <span><i class="leg-dot app"></i>Hồ sơ đang xét</span>
+                <span><i class="leg-dot good"></i>TB Tốt</span>
+                <span><i class="leg-dot bad"></i>TB Nợ xấu</span>
+              </div>
+            </div>
+
+            <!-- Card C: Interactive Live What-If Sliders & Summary -->
+            <div class="card">
+              <div class="card-head">
+                <h3>Mô phỏng Tham số Trực tiếp</h3>
+                <span class="pill pill-neutral">Live What-If</span>
+              </div>
+              <div class="slider-group">
+                <div class="slider-row">
+                  <div class="slider-top">
+                    <label for="simDuration">Thời hạn vay</label>
+                    <strong id="simDurationVal">12 tháng</strong>
+                  </div>
+                  <input type="range" id="simDuration" min="4" max="72" step="1" value="12" />
+                </div>
+                <div class="slider-row">
+                  <div class="slider-top">
+                    <label for="simAmount">Số tiền vay</label>
+                    <strong id="simAmountVal">3,000 DM</strong>
+                  </div>
+                  <input type="range" id="simAmount" min="250" max="18500" step="50" value="3000" />
+                </div>
+              </div>
+              <div class="nl-summary-box">
+                <div class="nl-title">Tóm tắt dành cho Thẩm định viên</div>
+                <div id="nlLead" class="nl-lead"></div>
+                <ul id="nlBullets" class="nl-list"></ul>
+              </div>
+            </div>
+          </div>
+
+          <!-- Row 2: SHAP Waterfall + LIME & Counterfactuals -->
+          <div class="dash-grid-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Biểu đồ SHAP Waterfall (Chuỗi cộng dồn)</h3>
+                  <p class="card-sub">Theo dõi từng yếu tố đẩy xác suất từ mức nền đến kết quả cuối (<span id="shapSpaceTag">Xác suất</span>)</p>
+                </div>
+              </div>
+              <div id="shapWaterfallSvg" class="waterfall-wrap"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>Kiểm chứng LIME &amp; Đề xuất Cải thiện</h3>
+                  <p class="card-sub">So sánh luật điều kiện cục bộ LIME và phương án giảm rủi ro</p>
+                </div>
+              </div>
+              <div class="sub-section-title">Điều kiện cục bộ (LIME Local Surrogate)</div>
+              <div id="limeBars" class="bar-list" style="margin-bottom: 16px;"></div>
+              <div class="sub-section-title">Gợi ý Counterfactual (1-click áp dụng)</div>
+              <div id="whatIfGrid" class="whatif-grid"></div>
+            </div>
+          </div>
+
+          <!-- Row 3: Applicant Full Profile Form -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3>Chi tiết 20 Đặc trưng Hồ sơ Khách hàng</h3>
+                <p class="card-sub">Chỉnh sửa thông số bất kỳ và nhấn &ldquo;Cập nhật Thẩm định&rdquo; để chạy lại toàn bộ SHAP &amp; LIME</p>
+              </div>
+              <button type="button" id="btnPredictTop" class="btn-primary-sm">Cập nhật Thẩm định</button>
+            </div>
+            <form id="applicantForm">
+              <div class="form-grid-4" id="primaryFields"></div>
+              <details class="extra-fields">
+                <summary>Hiển thị thêm 12 đặc trưng bổ sung (Nghề nghiệp, Tài sản, Cư trú...)</summary>
+                <div class="form-grid-4" id="secondaryFields"></div>
+              </details>
+            </form>
+          </div>
+        </section>
+
+        <!-- TAB 2: TRỢ LÝ CHATBOT XAI -->
+        <section id="tab-chat" class="tab-panel">
+          <div class="chat-workspace">
+            <div class="card chat-main-card">
+              <div class="card-head">
+                <div>
+                  <h3>Trợ lý AI Thẩm định Rủi ro Tín dụng (Chatbot XAI)</h3>
+                  <p class="card-sub">Giải thích lý do từ chối/duyệt dựa trên SHAP/LIME, thử giả định What-If hoặc chuyển hồ sơ (vd: #234)</p>
+                </div>
+                <div style="display: flex; gap: 8px; align-items: center;">
+                  <span id="llmStatusBadge" class="pill pill-info">API: ...</span>
+                  <button type="button" id="btnClearChat" class="btn-outline">Làm mới</button>
+                </div>
+              </div>
+              <div id="chatMessages" class="chat-messages"></div>
+              <div id="chatSuggestions" class="chat-suggestions"></div>
+              <form id="chatForm" class="chat-input-row">
+                <input type="text" id="chatInput" placeholder="Nhập câu hỏi tiếng Việt (vd: Tại sao hồ sơ bị từ chối? hoặc Nếu giảm thời hạn xuống 12 tháng?)" autocomplete="off" />
+                <button type="submit" id="btnSendChat" class="btn-primary-sm">Gửi câu hỏi</button>
+              </form>
+            </div>
+
+            <div class="chat-side-col">
+              <div class="card">
+                <div class="card-head"><h3>Hồ sơ Đang Phân tích</h3></div>
+                <div class="chat-context-kpis">
+                  <div><span>Mô hình</span><strong id="chatCtxModel">--</strong></div>
+                  <div><span>Xác suất P(bad)</span><strong id="chatCtxProb">--</strong></div>
+                  <div><span>Điểm tín dụng</span><strong id="chatCtxScore">--</strong></div>
+                  <div><span>Kết luận</span><strong id="chatCtxDecision">--</strong></div>
+                </div>
+                <div class="sub-section-title" style="margin-top: 12px;">Top 5 Đóng góp SHAP</div>
+                <div id="chatMiniShap" class="mini-shap-list"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h3>Cấu hình API Mở (LLM)</h3>
+                </div>
+                <p class="card-sub">Chọn nhanh nhà cung cấp tương thích OpenAI hoặc nhập key riêng (tự động fallback XAI nội bộ nếu lỗi)</p>
+                <div class="provider-presets">
+                  <button type="button" class="chip-btn" data-url="https://api.x.ai/v1" data-model="grok-3-mini">xAI Grok</button>
+                  <button type="button" class="chip-btn" data-url="https://api.groq.com/openai/v1" data-model="llama-3.3-70b-versatile">Groq (Free)</button>
+                  <button type="button" class="chip-btn" data-url="https://openrouter.ai/api/v1" data-model="meta-llama/llama-3.3-70b-instruct:free">OpenRouter</button>
+                  <button type="button" class="chip-btn" data-url="http://localhost:11434/v1" data-model="qwen2.5:7b">Ollama Local</button>
+                </div>
+                <div class="form-field" style="margin-bottom: 8px;">
+                  <label for="llmBaseUrl">Base URL</label>
+                  <input type="text" id="llmBaseUrl" placeholder="https://api.x.ai/v1" />
+                </div>
+                <div class="form-field" style="margin-bottom: 8px;">
+                  <label for="llmModel">Model ID</label>
+                  <input type="text" id="llmModel" placeholder="grok-3-mini" />
+                </div>
+                <div class="form-field" style="margin-bottom: 10px;">
+                  <label for="llmApiKey">API Key mới (để trống nếu giữ .env)</label>
+                  <input type="password" id="llmApiKey" placeholder="xai-... / gsk_... / sk-or-..." autocomplete="off" />
+                </div>
+                <button type="button" id="btnSaveLlm" class="btn-primary-sm" style="width: 100%;">Lưu &amp; Kiểm tra kết nối</button>
+                <div id="llmTestResult" class="llm-test-note"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: SO SÁNH MÔ HÌNH & GLOBAL XAI -->
+        <section id="tab-global" class="tab-panel">
+          <div class="kpi-highlight-grid" id="modelWinnerCards"></div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3>Bảng So sánh Hiệu năng 4 Mô hình (German Credit)</h3>
+                <p class="card-sub" id="datasetStatsTag">800 Train / 200 Test (Stratified 70/30)</p>
+              </div>
+              <button type="button" id="btnRetrainOpenML" class="btn-primary-sm">Tải OpenML API &amp; Huấn luyện lại</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="metricsTable">
+                <thead>
+                  <tr>
+                    <th>Mô hình</th>
+                    <th>CV ROC-AUC</th>
+                    <th>Test ROC-AUC</th>
+                    <th>PR-AUC</th>
+                    <th>F1-Score (Bad)</th>
+                    <th>Recall (Bad)</th>
+                    <th>Precision (Bad)</th>
+                    <th>Accuracy</th>
+                    <th>Brier Score</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="dash-grid-2">
+            <div class="card">
+              <div class="card-head"><h3>Permutation Importance (Top 10 đặc trưng)</h3></div>
+              <div class="table-wrap">
+                <table class="data-table" id="permTable">
+                  <thead><tr><th>Đặc trưng</th><th>Ý nghĩa</th><th>Mức giảm ROC-AUC</th></tr></thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h3>Luật Quyết định Nội tại (Decision Tree depth ≤ 3)</h3></div>
+              <pre id="treeRulesBox" class="rules-box"></pre>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3>Thư viện Biểu đồ Global XAI (Bấm vào ảnh để phóng to)</h3>
+                <p class="card-sub">Tổng hợp kết quả trực quan hóa từ pipeline huấn luyện</p>
+              </div>
+            </div>
+            <div class="gallery-grid">
+              <div class="plot-card" data-title="Đường cong ROC & Precision-Recall"><img src="/outputs/03_roc_pr_curves.png" alt="ROC PR" /><h4>Đường cong ROC &amp; Precision-Recall</h4></div>
+              <div class="plot-card" data-title="SHAP Summary Beeswarm (Random Forest)"><img src="/outputs/08_shap_beeswarm.png" alt="SHAP Beeswarm" /><h4>SHAP Summary Beeswarm (Random Forest)</h4></div>
+              <div class="plot-card" data-title="Partial Dependence Plot (PDP)"><img src="/outputs/07_pdp_numeric.png" alt="PDP" /><h4>Partial Dependence Plot (Duration, Amount, Age)</h4></div>
+              <div class="plot-card" data-title="Logistic Regression Log-Odds"><img src="/outputs/05_logistic_coefficients.png" alt="Logistic Odds" /><h4>Logistic Regression Log-Odds (Tăng/Giảm rủi ro)</h4></div>
+              <div class="plot-card" data-title="Permutation Feature Importance"><img src="/outputs/06_permutation_importance.png" alt="Permutation" /><h4>Permutation Feature Importance</h4></div>
+              <div class="plot-card" data-title="Tỷ lệ rủi ro theo Tài khoản Thanh toán"><img src="/outputs/02_checking_status_risk.png" alt="Checking Risk" /><h4>Tỷ lệ rủi ro theo Tài khoản Thanh toán</h4></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: DANH MỤC & BATCH CSV -->
+        <section id="tab-batch" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3>Thẩm định Danh mục Khách hàng (Batch Scoring)</h3>
+                <p class="card-sub">Chấm điểm hàng loạt hồ sơ từ tập kiểm tra hoặc file CSV tải lên</p>
+              </div>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+                <select id="batchModelSelect" class="select-sm"></select>
+                <button type="button" id="btnLoadBatchTest" class="btn-outline">Chấm 50 hồ sơ Test</button>
+                <label class="btn-outline" style="cursor: pointer;">
+                  Tải lên CSV
+                  <input type="file" id="csvUploadInput" accept=".csv" style="display: none;" />
+                </label>
+                <button type="button" id="btnExportBatchCsv" class="btn-primary-sm">Xuất kết quả CSV</button>
+              </div>
+            </div>
+
+            <div class="batch-toolbar">
+              <div class="kpi-highlight-grid" style="flex: 1; margin-bottom: 0;">
+                <div class="mini-stat"><span>Tổng hồ sơ</span><strong id="batchTotal">--</strong></div>
+                <div class="mini-stat good"><span>Phê duyệt (&lt;35%)</span><strong id="batchApproved">--</strong></div>
+                <div class="mini-stat warn"><span>Thẩm định (35–50%)</span><strong id="batchReview">--</strong></div>
+                <div class="mini-stat bad"><span>Từ chối (&ge;50%)</span><strong id="batchHigh">--</strong></div>
+              </div>
+              <div class="filter-pills" id="batchFilters">
+                <button type="button" class="chip-btn active" data-filter="all">Tất cả</button>
+                <button type="button" class="chip-btn" data-filter="Phê duyệt">Phê duyệt</button>
+                <button type="button" class="chip-btn" data-filter="Thẩm định">Thẩm định</button>
+                <button type="button" class="chip-btn" data-filter="Từ chối">Từ chối</button>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table" id="batchTable">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Tài khoản TT</th>
+                    <th>Thời hạn</th>
+                    <th>Số tiền vay</th>
+                    <th>Tuổi</th>
+                    <th>P(bad)</th>
+                    <th>Điểm TD</th>
+                    <th>Quyết định</th>
+                    <th>Thực tế</th>
+                    <th>Hành động</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- LIGHTBOX MODAL FOR GLOBAL PLOTS -->
+  <div id="plotModal" class="modal-backdrop">
+    <div class="modal-box">
+      <div class="modal-head">
+        <strong id="plotModalTitle">Biểu đồ</strong>
+        <button type="button" id="btnCloseModal" class="btn-outline">Đóng</button>
+      </div>
+      <img id="plotModalImg" src="" alt="Zoomed Plot" />
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

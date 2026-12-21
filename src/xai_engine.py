@@ -1,0 +1,1007 @@
+"""
+Engine đánh giá rủi ro tín dụng và giải thích XAI thời gian thực cho ứng dụng Web.
+Tái sử dụng pipeline chuẩn từ src/credit_risk_pipeline.py.
+"""
+
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Optional, Tuple
+import urllib.error
+import urllib.request
+
+import lime.lime_tabular
+import numpy as np
+import pandas as pd
+import shap
+from sklearn.datasets import fetch_openml
+from sklearn.inspection import permutation_importance
+from sklearn.model_selection import train_test_split
+from sklearn.tree import export_text
+
+from src.credit_risk_pipeline import (
+    RANDOM_STATE,
+    evaluate_models,
+    load_and_prepare_data,
+    save_eda_plots,
+    save_evaluation_plots,
+    run_xai_suite,
+)
+
+FEATURE_LABELS_VI: Dict[str, str] = {
+    "checking_status": "Tài khoản thanh toán",
+    "duration": "Thời hạn vay (tháng)",
+    "credit_history": "Lịch sử tín dụng",
+    "purpose": "Mục đích vay",
+    "credit_amount": "Số tiền vay (DM)",
+    "savings_status": "Tài khoản tiết kiệm",
+    "employment": "Thâm niên làm việc",
+    "installment_commitment": "Tỷ lệ trả góp / thu nhập (%)",
+    "personal_status": "Tình trạng cá nhân",
+    "other_parties": "Người bảo lãnh / đồng vay",
+    "residence_since": "Số năm cư trú hiện tại",
+    "property_magnitude": "Tài sản đảm bảo",
+    "age": "Tuổi khách hàng",
+    "other_payment_plans": "Khoản trả góp khác",
+    "housing": "Tình trạng nhà ở",
+    "existing_credits": "Số khoản vay hiện tại",
+    "job": "Nghề nghiệp",
+    "num_dependents": "Số người phụ thuộc",
+    "own_telephone": "Có điện thoại đăng ký",
+    "foreign_worker": "Lao động nước ngoài",
+}
+
+VALUE_LABELS_VI: Dict[str, Dict[str, str]] = {
+    "checking_status": {
+        "<0": "Số dư âm (< 0 DM)",
+        "0<=X<200": "Từ 0 đến < 200 DM",
+        ">=200": "Từ >= 200 DM",
+        "no checking": "Không dùng tài khoản vãng lai",
+    },
+    "credit_history": {
+        "no credits/all paid": "Chưa vay / đã trả hết tại NH này",
+        "all paid": "Đã trả đủ các khoản trước",
+        "existing paid": "Đang trả đúng hạn",
+        "delayed previously": "Từng chậm trả trước đây",
+        "critical/other existing credit": "Tài khoản đặc biệt / có nợ nơi khác",
+    },
+    "savings_status": {
+        "<100": "Dưới 100 DM",
+        "100<=X<500": "100 đến < 500 DM",
+        "500<=X<1000": "500 đến < 1.000 DM",
+        ">=1000": "Từ 1.000 DM trở lên",
+        "no known savings": "Không rõ / không có tiết kiệm",
+    },
+    "employment": {
+        "unemployed": "Thất nghiệp",
+        "<1": "Dưới 1 năm",
+        "1<=X<4": "1 đến < 4 năm",
+        "4<=X<7": "4 đến < 7 năm",
+        ">=7": "Từ 7 năm trở lên",
+    },
+    "purpose": {
+        "radio/tv": "Mua thiết bị điện tử (Radio/TV)",
+        "education": "Giáo dục / học tập",
+        "furniture/equipment": "Nội thất / trang thiết bị",
+        "new car": "Mua xe mới",
+        "used car": "Mua xe cũ",
+        "business": "Kinh doanh",
+        "domestic appliance": "Đồ gia dụng",
+        "repairs": "Sửa chữa nhà cửa",
+        "retraining": "Đào tạo nghề",
+        "other": "Mục đích khác",
+    },
+    "housing": {"own": "Nhà sở hữu", "rent": "Nhà thuê", "for free": "Ở miễn phí"},
+    "property_magnitude": {
+        "real estate": "Bất động sản",
+        "life insurance": "Bảo hiểm nhân thọ / quỹ tiết kiệm",
+        "car": "Ô tô hoặc tài sản khác",
+        "no known property": "Không có tài sản đảm bảo",
+    },
+    "other_payment_plans": {"none": "Không có", "bank": "Ngân hàng khác", "stores": "Cửa hàng trả góp"},
+    "other_parties": {"none": "Không có", "co applicant": "Người đồng vay", "guarantor": "Người bảo lãnh"},
+    "job": {
+        "unemp/unskilled non res": "Thất nghiệp / lao động phổ thông (tạm trú)",
+        "unskilled resident": "Lao động phổ thông (cư trú)",
+        "skilled": "Lao động có tay nghề / nhân viên",
+        "high qualif/self emp/mgmt": "Quản lý / chuyên môn cao / tự doanh",
+    },
+    "own_telephone": {"yes": "Có", "none": "Không"},
+    "foreign_worker": {"yes": "Có", "no": "Không"},
+}
+
+
+def _sigmoid(x: float) -> float:
+    return float(1.0 / (1.0 + np.exp(-x)))
+
+
+class CreditRiskEngine:
+    """Quản lý mô hình học máy, giải thích SHAP/LIME và mô phỏng What-If."""
+
+    def __init__(self, root_dir: Path):
+        self.root_dir = root_dir
+        self.data_path = root_dir / "data" / "german_credit.csv"
+        self.output_dir = root_dir / "outputs"
+        self.output_dir.mkdir(exist_ok=True)
+
+        self.df, self.X, self.y, self.num_cols, self.cat_cols = load_and_prepare_data(
+            self.data_path
+        )
+        self.X_train, self.X_test, self.y_train, self.y_test = train_test_split(
+            self.X, self.y, test_size=0.2, stratify=self.y, random_state=RANDOM_STATE
+        )
+
+        self.results_df, self.fitted_pipelines = evaluate_models(
+            self.X_train, self.X_test, self.y_train, self.y_test, self.num_cols, self.cat_cols
+        )
+        self.best_test_model = self.results_df.iloc[0]["Model"]
+        ensemble_df = self.results_df[self.results_df["Model"].isin(["Random Forest", "XGBoost"])]
+        self.default_model = ensemble_df.sort_values("CV ROC-AUC (mean)", ascending=False).iloc[0]["Model"]
+
+        # Đảm bảo toàn bộ biểu đồ toàn cục có sẵn nếu chưa tồn tại
+        if not (self.output_dir / "08_shap_beeswarm.png").exists():
+            save_eda_plots(self.df, self.output_dir)
+            save_evaluation_plots(
+                self.fitted_pipelines, self.X_test, self.y_test, self.best_test_model, self.output_dir
+            )
+            run_xai_suite(
+                self.fitted_pipelines, self.X_train, self.X_test, self.y_test, self.default_model, self.output_dir
+            )
+
+        self.shap_explainers: Dict[str, Any] = {}
+        self.lime_explainers: Dict[str, Any] = {}
+        self.feature_names_map: Dict[str, List[str]] = {}
+        self._init_explainers()
+        self._compute_global_summary()
+
+        self.llm_api_key: str = ""
+        self.llm_base_url: str = "https://api.x.ai/v1"
+        self.llm_model: str = "grok-3-mini"
+        self.use_external_llm: bool = True
+        self._load_env_config()
+
+    def _load_env_config(self):
+        """Đọc cấu hình API mở từ biến môi trường hoặc tệp .env (không lưu cứng trong code)."""
+        env_path = self.root_dir / ".env"
+        if env_path.exists():
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+        self.llm_api_key = os.environ.get("XAI_API_KEY", "").strip()
+        self.llm_base_url = os.environ.get("XAI_BASE_URL", "https://api.x.ai/v1").strip().rstrip("/")
+        self.llm_model = os.environ.get("XAI_MODEL", "grok-3-mini").strip()
+
+    def get_llm_status(self) -> Dict[str, Any]:
+        """Trả về trạng thái kết nối API mở (che khóa bí mật)."""
+        key = self.llm_api_key
+        masked = f"{key[:6]}...{key[-4:]}" if len(key) > 12 else ("Đã cấu hình" if key else "Chưa cấu hình")
+        return {
+            "configured": bool(key),
+            "masked_key": masked,
+            "base_url": self.llm_base_url,
+            "model": self.llm_model,
+            "enabled": self.use_external_llm,
+        }
+
+    def _parse_http_error_vi(self, code: int, body: str) -> str:
+        """Chuyển lỗi JSON từ API ngoài thành thông báo tiếng Việt gọn, chuyên nghiệp."""
+        lower = body.lower()
+        if code == 403 and ("credit" in lower or "limit" in lower):
+            return "API ngoài hết credit / chạm giới hạn tháng (HTTP 403)"
+        if code == 401:
+            return "API key không hợp lệ hoặc đã hết hạn (HTTP 401)"
+        if code == 429:
+            return "API vượt quá giới hạn tốc độ gọi (HTTP 429)"
+        return f"Lỗi API ngoài (HTTP {code})"
+
+    def set_llm_config(
+        self, api_key: Optional[str], base_url: Optional[str], model: Optional[str], enabled: bool = True
+    ) -> Dict[str, Any]:
+        """Cập nhật cấu hình OpenAI-compatible API và kiểm tra kết nối /models."""
+        if api_key is not None and api_key.strip():
+            self.llm_api_key = api_key.strip()
+        if base_url is not None and base_url.strip():
+            self.llm_base_url = base_url.strip().rstrip("/")
+        if model is not None and model.strip():
+            self.llm_model = model.strip()
+        self.use_external_llm = bool(enabled)
+
+        test_ok = False
+        test_msg = "Chưa nhập API key"
+        if self.llm_api_key:
+            req = urllib.request.Request(
+                f"{self.llm_base_url}/models",
+                headers={"Authorization": f"Bearer {self.llm_api_key}", "User-Agent": "CreditXAI/1.0"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    avail = [m.get("id") for m in payload.get("data", [])][:8]
+                    test_ok = True
+                    test_msg = f"Kết nối thành công! Models sẵn có: {', '.join(avail) if avail else self.llm_model}"
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", errors="ignore")
+                test_msg = self._parse_http_error_vi(e.code, body)
+            except Exception as e:
+                test_msg = f"Lỗi kết nối: {e}"
+
+        return {**self.get_llm_status(), "test_ok": test_ok, "test_message": test_msg}
+
+    def retrain_from_openml(self) -> Dict[str, Any]:
+        """Tải dữ liệu mới nhất từ OpenML Open API (credit-g) và huấn luyện lại toàn bộ 4 mô hình."""
+        data = fetch_openml("credit-g", version=1, as_frame=True)
+        df_new = data.frame
+        df_new.to_csv(self.data_path, index=False)
+
+        self.df, self.X, self.y, self.num_cols, self.cat_cols = load_and_prepare_data(self.data_path)
+        self.X_train, self.X_test, self.y_train, self.y_test = train_test_split(
+            self.X, self.y, test_size=0.2, stratify=self.y, random_state=RANDOM_STATE
+        )
+        self.results_df, self.fitted_pipelines = evaluate_models(
+            self.X_train, self.X_test, self.y_train, self.y_test, self.num_cols, self.cat_cols
+        )
+        self.best_test_model = self.results_df.iloc[0]["Model"]
+        ensemble_df = self.results_df[self.results_df["Model"].isin(["Random Forest", "XGBoost"])]
+        self.default_model = ensemble_df.sort_values("CV ROC-AUC (mean)", ascending=False).iloc[0]["Model"]
+
+        self._init_explainers()
+        self._compute_global_summary()
+        return {
+            "status": "ok",
+            "source": "OpenML Open Data API (dataset: credit-g, v1)",
+            "rows": int(len(self.df)),
+            "metrics_table": self.results_df.round(4).to_dict(orient="records"),
+        }
+
+    def _init_explainers(self):
+        """Khởi tạo SHAP và LIME explainer cho từng mô hình."""
+        for name, pipe in self.fitted_pipelines.items():
+            prep = pipe.named_steps["preprocessor"]
+            clf = pipe.named_steps["classifier"]
+            enc_names = list(prep.get_feature_names_out())
+            self.feature_names_map[name] = enc_names
+
+            X_train_enc = prep.transform(self.X_train)
+            if name == "Logistic Regression":
+                self.shap_explainers[name] = shap.LinearExplainer(clf, X_train_enc)
+            else:
+                self.shap_explainers[name] = shap.TreeExplainer(clf)
+
+            self.lime_explainers[name] = lime.lime_tabular.LimeTabularExplainer(
+                training_data=X_train_enc,
+                feature_names=enc_names,
+                class_names=["Tín dụng tốt (0)", "Rủi ro (1)"],
+                mode="classification",
+                random_state=RANDOM_STATE,
+            )
+
+    def _compute_global_summary(self):
+        """Tính bảng đặc trưng quan trọng và luật cây để hiển thị trên tab Global XAI."""
+        pipe = self.fitted_pipelines[self.default_model]
+        perm = permutation_importance(
+            pipe, self.X_test, self.y_test, n_repeats=10, random_state=RANDOM_STATE, scoring="roc_auc"
+        )
+        self.perm_table = (
+            pd.DataFrame(
+                {
+                    "feature": self.X.columns,
+                    "label_vi": [FEATURE_LABELS_VI.get(c, c) for c in self.X.columns],
+                    "importance": perm.importances_mean,
+                    "std": perm.importances_std,
+                }
+            )
+            .sort_values("importance", ascending=False)
+            .to_dict(orient="records")
+        )
+
+        tree_pipe = self.fitted_pipelines["Decision Tree"]
+        tree_feats = list(tree_pipe.named_steps["preprocessor"].get_feature_names_out())
+        self.tree_rules = export_text(
+            tree_pipe.named_steps["classifier"], feature_names=tree_feats, max_depth=3
+        )
+
+        log_pipe = self.fitted_pipelines["Logistic Regression"]
+        log_feats = list(log_pipe.named_steps["preprocessor"].get_feature_names_out())
+        coefs = log_pipe.named_steps["classifier"].coef_[0]
+        odds_df = pd.DataFrame(
+            {"feature": log_feats, "coef": coefs, "odds_ratio": np.exp(coefs)}
+        ).sort_values("coef", ascending=False)
+        self.top_odds_increase = odds_df.head(6).round(4).to_dict(orient="records")
+        self.top_odds_decrease = odds_df.tail(6).sort_values("coef").round(4).to_dict(orient="records")
+
+    def _map_encoded_to_original_feature(self, enc_name: str) -> str:
+        """Ánh xạ tên cột sau One-Hot Encoding về tên đặc trưng gốc ban đầu."""
+        if enc_name in self.num_cols:
+            return enc_name
+        # Sắp xếp giảm dần theo độ dài để tránh khớp nhầm prefix
+        for col in sorted(self.cat_cols, key=len, reverse=True):
+            if enc_name.startswith(col + "_"):
+                return col
+        return enc_name
+
+    def _coerce_applicant_df(self, applicant: Dict[str, Any]) -> pd.DataFrame:
+        """Chuẩn hóa kiểu dữ liệu 1 hồ sơ đầu vào thành DataFrame đúng schema."""
+        default_row = self.X_test.iloc[0].to_dict()
+        clean = {}
+        for col in self.X.columns:
+            val = applicant.get(col, default_row[col])
+            if col in self.num_cols:
+                clean[col] = float(val)
+            else:
+                clean[col] = str(val)
+        return pd.DataFrame([clean], columns=self.X.columns)
+
+    def _format_value_vi(self, col: str, val: Any) -> str:
+        if col in self.num_cols:
+            num = float(val)
+            return f"{int(num):,}" if num.is_integer() else f"{num:,.2f}"
+        return VALUE_LABELS_VI.get(col, {}).get(str(val), str(val))
+
+    def predict_and_explain(
+        self, applicant: Dict[str, Any], model_name: str = None, include_lime: bool = True
+    ) -> Dict[str, Any]:
+        """Chấm điểm 1 hồ sơ khách hàng và sinh giải thích SHAP, LIME, ngôn ngữ tự nhiên & What-If."""
+        if not model_name or model_name not in self.fitted_pipelines:
+            model_name = self.default_model
+
+        row_df = self._coerce_applicant_df(applicant)
+        pipe = self.fitted_pipelines[model_name]
+        prep = pipe.named_steps["preprocessor"]
+        clf = pipe.named_steps["classifier"]
+
+        prob_bad = float(pipe.predict_proba(row_df)[0, 1])
+        credit_score = int(round(850 - prob_bad * 550))
+        if prob_bad < 0.35:
+            risk_level = "Thấp"
+            decision = "Phê duyệt"
+            badge = "approved"
+        elif prob_bad < 0.50:
+            risk_level = "Trung bình"
+            decision = "Cần thẩm định thêm"
+            badge = "review"
+        else:
+            risk_level = "Cao"
+            decision = "Từ chối / Yêu cầu tài sản bổ sung"
+            badge = "rejected"
+
+        # Tính SHAP
+        X_enc = prep.transform(row_df)
+        enc_names = self.feature_names_map[model_name]
+        explainer = self.shap_explainers[model_name]
+        sv = explainer.shap_values(X_enc)
+
+        if isinstance(sv, list):
+            # SHAP cũ trả list theo từng lớp
+            shap_vec = np.asarray(sv[1])[0]
+            base_val = float(np.asarray(explainer.expected_value)[1])
+        elif np.asarray(sv).ndim == 3:
+            # RandomForest / DecisionTree trả shape (1, n_features, 2)
+            shap_vec = np.asarray(sv)[0, :, 1]
+            ev = np.asarray(explainer.expected_value)
+            base_val = float(ev[1] if ev.ndim > 0 else ev)
+        else:
+            shap_vec = np.asarray(sv)[0]
+            ev = np.asarray(explainer.expected_value)
+            base_val = float(ev.item() if ev.size == 1 else ev[0])
+
+        # Gom SHAP theo 20 đặc trưng gốc để người dùng nghiệp vụ đọc cực kỳ dễ hiểu
+        grouped_shap: Dict[str, float] = {c: 0.0 for c in self.X.columns}
+        for enc_name, s_val in zip(enc_names, shap_vec):
+            orig = self._map_encoded_to_original_feature(enc_name)
+            grouped_shap[orig] += float(s_val)
+
+        shap_items = []
+        raw_row = row_df.iloc[0].to_dict()
+        for col, s_val in grouped_shap.items():
+            shap_items.append(
+                {
+                    "feature": col,
+                    "label_vi": FEATURE_LABELS_VI.get(col, col),
+                    "raw_value": raw_row[col],
+                    "value_vi": self._format_value_vi(col, raw_row[col]),
+                    "shap_value": round(s_val, 5),
+                }
+            )
+        shap_items.sort(key=lambda d: abs(d["shap_value"]), reverse=True)
+
+        # LIME
+        lime_items = []
+        if include_lime:
+            lime_exp = self.lime_explainers[model_name].explain_instance(
+                X_enc[0], clf.predict_proba, num_features=8
+            )
+            for cond, weight in lime_exp.as_list():
+                lime_items.append({"condition": cond, "weight": round(float(weight), 5)})
+
+        # Sinh giải thích ngôn ngữ tự nhiên
+        risk_up = [d for d in shap_items if d["shap_value"] > 0][:3]
+        risk_down = [d for d in shap_items if d["shap_value"] < 0][:3]
+        if prob_bad >= 0.50:
+            summary_lead = f"Hồ sơ bị xếp mức rủi ro CAO ({prob_bad:.1%}, điểm tín dụng {credit_score}/850)."
+        elif prob_bad >= 0.35:
+            summary_lead = f"Hồ sơ ở mức rủi ro TRUNG BÌNH ({prob_bad:.1%}, điểm tín dụng {credit_score}/850), nên kiểm tra thêm chứng từ thu nhập."
+        else:
+            summary_lead = f"Hồ sơ đạt mức AN TOÀN ({prob_bad:.1%}, điểm tín dụng {credit_score}/850), đủ điều kiện phê duyệt."
+
+        # Mô phỏng What-If (Counterfactual đơn giản & có ý nghĩa nghiệp vụ)
+        what_if_suggestions = self._generate_what_if(row_df, pipe, prob_bad)
+
+        space_note = (
+            "Xác suất" if model_name in ["Random Forest", "Decision Tree"] else "Log-Odds"
+        )
+        base_prob = (
+            base_val if space_note == "Xác suất" else _sigmoid(base_val)
+        )
+
+        # Dữ liệu chuỗi cộng dồn (Waterfall Cascade) từ mức nền -> đầu ra
+        top_wf = shap_items[:7]
+        rest_sum = sum(d["shap_value"] for d in shap_items[7:])
+        waterfall_steps = []
+        cursor = float(base_val)
+        for d in top_wf:
+            nxt = cursor + d["shap_value"]
+            waterfall_steps.append(
+                {
+                    "label": f"{d['label_vi']}: {d['value_vi']}",
+                    "delta": round(d["shap_value"], 5),
+                    "start": round(cursor, 5),
+                    "end": round(nxt, 5),
+                }
+            )
+            cursor = nxt
+        if abs(rest_sum) > 1e-5:
+            waterfall_steps.append(
+                {
+                    "label": f"{len(shap_items) - 7} yếu tố khác",
+                    "delta": round(rest_sum, 5),
+                    "start": round(cursor, 5),
+                    "end": round(cursor + rest_sum, 5),
+                }
+            )
+
+        # Chỉ số Radar 5 chiều sức khỏe tài chính (0 = yếu, 100 = rất tốt)
+        chk_map = {"<0": 20, "0<=X<200": 55, ">=200": 90, "no checking": 85}
+        sav_map = {"<100": 25, "100<=X<500": 50, "500<=X<1000": 75, ">=1000": 95, "no known savings": 60}
+        hist_map = {
+            "delayed previously": 25,
+            "all paid": 60,
+            "no credits/all paid": 45,
+            "existing paid": 70,
+            "critical/other existing credit": 85,
+        }
+        dur_score = max(10, min(100, round(100 - (float(raw_row["duration"]) - 4) / 68 * 90)))
+        amt_score = max(10, min(100, round(100 - (float(raw_row["credit_amount"]) - 250) / 18000 * 90)))
+        radar_profile = [
+            {"axis": "Tài khoản TT", "applicant": chk_map.get(str(raw_row["checking_status"]), 50), "good_avg": 72, "bad_avg": 38},
+            {"axis": "Kỳ hạn ngắn", "applicant": dur_score, "good_avg": 78, "bad_avg": 60},
+            {"axis": "Hạn mức vừa", "applicant": amt_score, "good_avg": 85, "bad_avg": 74},
+            {"axis": "Tiết kiệm", "applicant": sav_map.get(str(raw_row["savings_status"]), 50), "good_avg": 52, "bad_avg": 35},
+            {"axis": "Lịch sử TD", "applicant": hist_map.get(str(raw_row["credit_history"]), 50), "good_avg": 75, "bad_avg": 58},
+        ]
+
+        return {
+            "model": model_name,
+            "prob_bad": round(prob_bad, 4),
+            "prob_good": round(1.0 - prob_bad, 4),
+            "credit_score": credit_score,
+            "risk_level": risk_level,
+            "decision": decision,
+            "badge": badge,
+            "shap_space": space_note,
+            "base_value": round(base_val, 4),
+            "base_prob": round(base_prob, 4),
+            "shap_features": shap_items[:12],
+            "waterfall_steps": waterfall_steps,
+            "radar_profile": radar_profile,
+            "risk_up": risk_up,
+            "risk_down": risk_down,
+            "summary_lead": summary_lead,
+            "lime_features": lime_items,
+            "what_if": what_if_suggestions,
+        }
+
+    def _generate_what_if(self, row_df: pd.DataFrame, pipe, base_prob: float) -> List[Dict[str, Any]]:
+        """Thử nghiệm các điều chỉnh thực tế để xem mức giảm xác suất rủi ro."""
+        candidates = []
+        row = row_df.iloc[0]
+
+        scenarios = []
+        if float(row["duration"]) > 18:
+            scenarios.append(("Giảm thời hạn vay xuống 12 tháng", {"duration": 12.0}))
+        if float(row["duration"]) > 24:
+            scenarios.append(("Giảm thời hạn vay xuống 18 tháng", {"duration": 18.0}))
+        if float(row["credit_amount"]) > 2500:
+            new_amt = round(float(row["credit_amount"]) * 0.6, 0)
+            scenarios.append((f"Giảm số tiền vay 40% (còn {int(new_amt):,} DM)", {"credit_amount": new_amt}))
+        if str(row["checking_status"]) == "<0":
+            scenarios.append(("Tất toán âm, nâng tài khoản thanh toán lên >= 200 DM", {"checking_status": ">=200"}))
+        if str(row["savings_status"]) in ["<100", "no known savings"]:
+            scenarios.append(("Bổ sung sổ tiết kiệm >= 500 DM", {"savings_status": "500<=X<1000"}))
+        if str(row["other_parties"]) == "none":
+            scenarios.append(("Bổ sung người bảo lãnh (guarantor)", {"other_parties": "guarantor"}))
+
+        # Kịch bản kết hợp nếu đang rủi ro cao
+        if base_prob >= 0.50 and float(row["duration"]) > 18 and float(row["credit_amount"]) > 2500:
+            new_amt = round(float(row["credit_amount"]) * 0.6, 0)
+            scenarios.append(
+                (
+                    f"Kết hợp: vay 12 tháng + giảm khoản vay còn {int(new_amt):,} DM",
+                    {"duration": 12.0, "credit_amount": new_amt},
+                )
+            )
+
+        for label, updates in scenarios:
+            mod_df = row_df.copy()
+            for k, v in updates.items():
+                mod_df.loc[:, k] = v
+            new_prob = float(pipe.predict_proba(mod_df)[0, 1])
+            delta = new_prob - base_prob
+            if delta < -0.01:
+                candidates.append(
+                    {
+                        "action": label,
+                        "new_prob_bad": round(new_prob, 4),
+                        "delta": round(delta, 4),
+                        "flips_to_approve": new_prob < 0.50 and base_prob >= 0.50,
+                    }
+                )
+
+        candidates.sort(key=lambda x: x["new_prob_bad"])
+        return candidates[:4]
+
+    def get_metadata(self) -> Dict[str, Any]:
+        """Trả về schema form, danh sách preset mẫu và kết quả đánh giá toàn cục."""
+        # Chọn các hồ sơ mẫu thực tế từ tập Test
+        rf_pipe = self.fitted_pipelines[self.default_model]
+        probs = rf_pipe.predict_proba(self.X_test)[:, 1]
+        hi_pos = int(np.argmax(probs))
+        lo_pos = int(np.argmin(probs))
+        mid_pos = int(np.argmin(np.abs(probs - 0.45)))
+
+        def row_to_dict(pos: int) -> Dict[str, Any]:
+            r = self.X_test.iloc[pos].to_dict()
+            for k in self.num_cols:
+                r[k] = float(r[k])
+            return r
+
+        presets = [
+            {
+                "id": "high_risk",
+                "name": f"Hồ sơ Rủi ro Cao (#{self.X_test.index[hi_pos]})",
+                "desc": f"Thực tế: Nợ xấu (bad) | Xác suất RF: {probs[hi_pos]:.1%}",
+                "data": row_to_dict(hi_pos),
+            },
+            {
+                "id": "medium_risk",
+                "name": f"Hồ sơ Cần Thẩm định (#{self.X_test.index[mid_pos]})",
+                "desc": f"Vùng ranh giới | Xác suất RF: {probs[mid_pos]:.1%}",
+                "data": row_to_dict(mid_pos),
+            },
+            {
+                "id": "low_risk",
+                "name": f"Hồ sơ An toàn (#{self.X_test.index[lo_pos]})",
+                "desc": f"Thực tế: Tốt (good) | Xác suất RF: {probs[lo_pos]:.1%}",
+                "data": row_to_dict(lo_pos),
+            },
+        ]
+
+        fields = []
+        for col in self.X.columns:
+            if col in self.num_cols:
+                fields.append(
+                    {
+                        "name": col,
+                        "label": FEATURE_LABELS_VI.get(col, col),
+                        "type": "number",
+                        "min": float(self.X[col].min()),
+                        "max": float(self.X[col].max()),
+                        "default": float(self.X[col].median()),
+                    }
+                )
+            else:
+                opts = [
+                    {"value": v, "label": VALUE_LABELS_VI.get(col, {}).get(v, v)}
+                    for v in self.X[col].unique().tolist()
+                ]
+                fields.append(
+                    {
+                        "name": col,
+                        "label": FEATURE_LABELS_VI.get(col, col),
+                        "type": "select",
+                        "options": opts,
+                        "default": str(self.X[col].mode()[0]),
+                    }
+                )
+
+        return {
+            "default_model": self.default_model,
+            "best_test_model": self.best_test_model,
+            "models": list(self.fitted_pipelines.keys()),
+            "metrics_table": self.results_df.round(4).to_dict(orient="records"),
+            "presets": presets,
+            "fields": fields,
+            "perm_table": self.perm_table[:10],
+            "tree_rules": self.tree_rules,
+            "top_odds_increase": self.top_odds_increase,
+            "top_odds_decrease": self.top_odds_decrease,
+            "dataset_info": {
+                "total": int(len(self.df)),
+                "train": int(len(self.X_train)),
+                "test": int(len(self.X_test)),
+                "good_count": int((self.y == 0).sum()),
+                "bad_count": int((self.y == 1).sum()),
+            },
+        }
+
+    def get_random_test_sample(self) -> Dict[str, Any]:
+        """Lấy ngẫu nhiên 1 hồ sơ từ tập kiểm tra kèm nhãn thực tế."""
+        pos = int(np.random.randint(0, len(self.X_test)))
+        r = self.X_test.iloc[pos].to_dict()
+        for k in self.num_cols:
+            r[k] = float(r[k])
+        return {
+            "index": int(self.X_test.index[pos]),
+            "actual": "Rủi ro (bad)" if self.y_test.iloc[pos] == 1 else "Tốt (good)",
+            "data": r,
+        }
+
+    def score_batch_df(self, df_in: pd.DataFrame, model_name: str = None, limit: int = 50) -> Dict[str, Any]:
+        """Chấm điểm hàng loạt hồ sơ từ DataFrame (tập Test hoặc CSV người dùng tải lên)."""
+        if not model_name or model_name not in self.fitted_pipelines:
+            model_name = self.default_model
+
+        pipe = self.fitted_pipelines[model_name]
+        work_df = df_in.copy()
+        actual_col = work_df["class"].tolist() if "class" in work_df.columns else None
+        for col in self.X.columns:
+            if col not in work_df.columns:
+                work_df[col] = self.X[col].mode()[0] if col in self.cat_cols else float(self.X[col].median())
+        X_sub = work_df[self.X.columns].copy()
+        for col in self.num_cols:
+            X_sub[col] = X_sub[col].astype(float)
+
+        probs = pipe.predict_proba(X_sub)[:, 1]
+        rows = []
+        for i in range(min(limit, len(X_sub))):
+            p = float(probs[i])
+            decision = "Phê duyệt" if p < 0.35 else ("Thẩm định" if p < 0.50 else "Từ chối")
+            row_dict = X_sub.iloc[i].to_dict()
+            rows.append(
+                {
+                    "row_id": int(X_sub.index[i]),
+                    "checking_status": str(row_dict["checking_status"]),
+                    "duration": float(row_dict["duration"]),
+                    "credit_amount": float(row_dict["credit_amount"]),
+                    "age": float(row_dict["age"]),
+                    "prob_bad": round(p, 4),
+                    "credit_score": int(round(850 - p * 550)),
+                    "decision": decision,
+                    "actual": actual_col[i] if actual_col is not None else "-",
+                    "raw_data": row_dict,
+                }
+            )
+
+        return {
+            "model": model_name,
+            "total_scored": int(len(X_sub)),
+            "high_risk_count": int((probs >= 0.50).sum()),
+            "review_count": int(((probs >= 0.35) & (probs < 0.50)).sum()),
+            "approved_count": int((probs < 0.35).sum()),
+            "rows": rows,
+        }
+
+    def _parse_what_if_from_text(self, text_lower: str) -> Dict[str, Any]:
+        """Trích xuất các giả định What-If từ câu hỏi tiếng Việt tự nhiên."""
+        updates: Dict[str, Any] = {}
+        dur_m = re.search(r"(?:thời hạn|kỳ hạn|duration)[^\d]{0,18}(\d+)", text_lower)
+        if not dur_m:
+            dur_m = re.search(r"(\d+)\s*tháng", text_lower)
+        if dur_m:
+            val = float(dur_m.group(1))
+            if 4 <= val <= 72:
+                updates["duration"] = val
+
+        amt_m = re.search(r"(?:vay|số tiền|khoản vay|hạn mức|amount)[^\d]{0,18}(\d[\d.,]*)", text_lower)
+        if amt_m and "tháng" not in text_lower[amt_m.start():amt_m.end() + 8]:
+            raw_num = amt_m.group(1).replace(".", "").replace(",", "")
+            if raw_num.isdigit():
+                val = float(raw_num)
+                if 250 <= val <= 20000:
+                    updates["credit_amount"] = val
+
+        age_m = re.search(r"(?:tuổi|age)[^\d]{0,12}(\d+)", text_lower)
+        if age_m:
+            val = float(age_m.group(1))
+            if 18 <= val <= 80:
+                updates["age"] = val
+
+        if "bảo lãnh" in text_lower or "guarantor" in text_lower:
+            updates["other_parties"] = "guarantor"
+        if "tiết kiệm" in text_lower and any(k in text_lower for k in ["tăng", "lên", "1000", "500", "nhiều"]):
+            updates["savings_status"] = ">=1000" if "1000" in text_lower else "500<=X<1000"
+        if any(k in text_lower for k in ["tài khoản dương", "tài khoản >= 200", "nâng tài khoản", "tất toán âm"]):
+            updates["checking_status"] = ">=200"
+        elif "không dùng tài khoản" in text_lower or "no checking" in text_lower:
+            updates["checking_status"] = "no checking"
+
+        return updates
+
+    def _call_open_llm_api(
+        self, user_msg: str, base_res: Dict[str, Any], applicant: Dict[str, Any], model_name: str
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Gọi OpenAI-compatible API (xAI Grok / Groq / OpenRouter / Ollama) kèm ngữ cảnh SHAP/LIME thật."""
+        if not (self.use_external_llm and self.llm_api_key):
+            return None, None
+
+        shap_summary = "\n".join(
+            f"- {d['label_vi']} = {d['value_vi']}: SHAP = {d['shap_value']:+.4f}"
+            for d in base_res["shap_features"][:8]
+        )
+        lime_summary = "\n".join(
+            f"- {d['condition']}: weight = {d['weight']:+.4f}"
+            for d in base_res["lime_features"][:5]
+        )
+        wf_summary = "\n".join(
+            f"- {w['action']} -> P(bad) mới {w['new_prob_bad']:.1%} (giảm {abs(w['delta']*100):.1f}%)"
+            for w in base_res["what_if"]
+        ) or "- Không có gợi ý bổ sung."
+        bench_summary = "\n".join(
+            f"- {r['Model']}: Test ROC-AUC={r['Test ROC-AUC']:.4f}, CV={r['CV ROC-AUC (mean)']:.4f}, Recall(Bad)={r['Recall (Bad)']:.1%}"
+            for r in self.results_df.to_dict(orient="records")
+        )
+
+        system_prompt = (
+            "Bạn là Trợ lý Chatbot XAI chuyên thẩm định rủi ro tín dụng ngân hàng, trả lời bằng tiếng Việt ngắn gọn, "
+            "chính xác và CHỈ sử dụng các số liệu thật dưới đây (không bịa số).\n\n"
+            f"Mô hình đang chọn: {model_name}\n"
+            f"Kết quả hồ sơ hiện tại: Quyết định={base_res['decision']}, Mức rủi ro={base_res['risk_level']}, "
+            f"P(bad)={base_res['prob_bad']:.2%}, Điểm tín dụng={base_res['credit_score']}/850, Nền={base_res['base_prob']:.1%}\n"
+            f"Thông số chính: checking_status={applicant.get('checking_status')}, duration={applicant.get('duration')} tháng, "
+            f"credit_amount={applicant.get('credit_amount')} DM, savings_status={applicant.get('savings_status')}, age={applicant.get('age')}\n\n"
+            f"Top đóng góp SHAP:\n{shap_summary}\n\n"
+            f"Top điều kiện LIME:\n{lime_summary}\n\n"
+            f"Mô phỏng What-If:\n{wf_summary}\n\n"
+            f"Bảng so sánh 4 mô hình (German Credit - 1000 hồ sơ):\n{bench_summary}"
+        )
+
+        body = json.dumps(
+            {
+                "model": self.llm_model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_msg},
+                ],
+                "temperature": 0.2,
+                "max_tokens": 550,
+            }
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            f"{self.llm_base_url}/chat/completions",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.llm_api_key}",
+                "User-Agent": "CreditXAI/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                content = data["choices"][0]["message"]["content"].strip()
+                return content, None
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            return None, self._parse_http_error_vi(e.code, err_body)
+        except Exception as e:
+            return None, f"Không kết nối được API mở ({e})"
+
+    def _local_chat_reply(
+        self, msg_l: str, base_res: Dict[str, Any], model_name: str
+    ) -> str:
+        """Bộ trả lời XAI nội bộ (dùng khi offline hoặc fallback khi API ngoài hết hạn mức)."""
+        if any(k in msg_l for k in ["làm sao", "cách nào", "cải thiện", "được duyệt", "gợi ý", "khắc phục", "what-if", "what if"]):
+            wf = base_res["what_if"]
+            if not wf:
+                return (
+                    f"Hồ sơ hiện tại đã có xác suất rủi ro thấp (**{base_res['prob_bad']:.1%}**, "
+                    f"khuyến nghị: **{base_res['decision']}**) nên không cần điều chỉnh thêm."
+                )
+            lines = [
+                f"Để giảm rủi ro từ **{base_res['prob_bad']:.1%}** (mô hình **{model_name}**), dưới đây là các phương án What-If hiệu quả nhất:"
+            ]
+            for idx, item in enumerate(wf, 1):
+                flip = " ✅ *(Đủ điều kiện xem xét duyệt)*" if item["flips_to_approve"] else ""
+                lines.append(
+                    f"{idx}. **{item['action']}** → P(bad) còn **{item['new_prob_bad']:.1%}** "
+                    f"(giảm {abs(item['delta']*100):.1f}%){flip}"
+                )
+            return "\n".join(lines)
+
+        if any(k in msg_l for k in ["shap", "lime", "khác nhau", "xai là gì", "khớp"]):
+            top_shap = base_res["shap_features"][:3]
+            top_lime = base_res["lime_features"][:3]
+            shap_txt = ", ".join(
+                f"`{d['label_vi']}` ({'+' if d['shap_value']>0 else ''}{d['shap_value']:.4f})"
+                for d in top_shap
+            )
+            lime_txt = ", ".join(
+                f"`{d['condition']}` ({'+' if d['weight']>0 else ''}{d['weight']:.4f})"
+                for d in top_lime
+            )
+            return (
+                f"**Đối chiếu SHAP và LIME trên hồ sơ hiện tại ({model_name}):**\n"
+                f"- **SHAP (Shapley Values):** Tính đóng góp chính xác theo lý thuyết trò chơi từ mức nền `{base_res['base_prob']:.1%}` lên `{base_res['prob_bad']:.1%}`. "
+                f"Top 3 yếu tố theo SHAP: {shap_txt}.\n"
+                f"- **LIME (Local Surrogate):** Xấp xỉ mô hình bằng hồi quy tuyến tính cục bộ quanh lân cận hồ sơ. "
+                f"Top 3 điều kiện theo LIME: {lime_txt}.\n"
+                f"👉 Khi cả SHAP và LIME cùng chỉ ra chung nhóm nguyên nhân (ví dụ tài khoản thanh toán, thời hạn vay, số tiền vay), "
+                f"độ tin cậy của lời giải thích cho khách hàng rất cao."
+            )
+
+        if any(k in msg_l for k in ["so sánh", "mô hình nào", "tốt nhất", "hiệu năng", "roc", "auc", "accuracy"]):
+            lines = ["**Kết quả đánh giá 4 mô hình trên bộ German Credit (800 train / 200 test):**"]
+            for r in self.results_df.to_dict(orient="records"):
+                lines.append(
+                    f"- **{r['Model']}**: Test ROC-AUC = `{r['Test ROC-AUC']:.4f}`, "
+                    f"CV 5-fold = `{r['CV ROC-AUC (mean)']:.4f}`, Recall(Bad) = `{r['Recall (Bad)']:.1%}`"
+                )
+            lines.append(
+                "\n💡 *Nhận xét:* **Logistic Regression** đạt Test ROC-AUC cao nhất (`0.8058`) và giải thích trực tiếp qua Odds Ratio; "
+                "**Random Forest** (`0.7927`) và **XGBoost** (`0.7902`) ổn định nhất trên Cross-Validation và được giải thích bằng SHAP/LIME."
+            )
+            return "\n".join(lines)
+
+        if any(k in msg_l for k in ["quan trọng nhất", "toàn cục", "global", "permutation", "odds"]):
+            top_perm = ", ".join(
+                f"**{p['label_vi']}** (`-{p['importance']:.4f}` AUC)"
+                for p in self.perm_table[:4]
+            )
+            return (
+                f"**Phân tích Toàn cục (Global XAI trên tập kiểm tra):**\n"
+                f"- Theo **Permutation Importance**, 4 yếu tố ảnh hưởng mạnh nhất đến độ chính xác mô hình là: {top_perm}.\n"
+                f"- Theo **Logistic Regression Odds Ratio**, các yếu tố làm tăng mạnh tỷ lệ vỡ nợ gồm `purpose_education` (OR=`2.61`), "
+                f"`checking_status_<0` (OR=`1.86`), và `savings_status_<100` (OR=`1.79`); trong khi `checking_status_no checking` (OR=`0.37`) giúp giảm mạnh rủi ro."
+            )
+
+        if any(k in msg_l for k in ["tại sao", "vì sao", "nguyên nhân", "giải thích", "từ chối", "duyệt", "phân tích", "hồ sơ", "kết quả", "điểm"]):
+            up_lines = [
+                f"  • **{d['label_vi']}** = `{d['value_vi']}` (SHAP `{d['shap_value']:+.4f}`)"
+                for d in base_res["risk_up"]
+            ] or ["  • Không có yếu tố đẩy rủi ro đáng kể."]
+            down_lines = [
+                f"  • **{d['label_vi']}** = `{d['value_vi']}` (SHAP `{d['shap_value']:+.4f}`)"
+                for d in base_res["risk_down"]
+            ] or ["  • Không có yếu tố kéo giảm rủi ro đáng kể."]
+            lime_top = base_res["lime_features"][0] if base_res["lime_features"] else None
+            lime_note = (
+                f"\n- **Kiểm chứng chéo bằng LIME:** Điều kiện nổi bật nhất là `{lime_top['condition']}` (trọng số `{lime_top['weight']:+.4f}`)."
+                if lime_top
+                else ""
+            )
+            return (
+                f"**Giải thích chi tiết hồ sơ hiện tại ({model_name}):**\n"
+                f"- **Kết luận:** {base_res['decision']} — Xác suất vỡ nợ **{base_res['prob_bad']:.2%}** (Điểm tín dụng **{base_res['credit_score']}/850**, mức nền `{base_res['base_prob']:.1%}`).\n"
+                f"- **Các yếu tố làm TĂNG rủi ro (SHAP dương):**\n" + "\n".join(up_lines) + "\n"
+                f"- **Các yếu tố giúp GIẢM rủi ro (SHAP âm):**\n" + "\n".join(down_lines) + lime_note
+            )
+
+        return (
+            f"Xin chào! Tôi là **Trợ lý Chatbot XAI** đang theo dõi hồ sơ hiện tại (mô hình **{model_name}**, "
+            f"P(bad) = **{base_res['prob_bad']:.2%}**, khuyến nghị: **{base_res['decision']}**).\n\n"
+            f"Bạn có thể hỏi tôi bằng tiếng Việt tự nhiên, ví dụ:\n"
+            f"- *\"Tại sao hồ sơ này bị từ chối/duyệt?\"*\n"
+            f"- *\"Làm sao để cải thiện hồ sơ này?\"*\n"
+            f"- *\"Nếu giảm thời hạn xuống 12 tháng và vay 3000 thì sao?\"*\n"
+            f"- *\"SHAP và LIME có khớp nhau không?\"* hoặc *\"So sánh 4 mô hình?\"*"
+        )
+
+    def chat_explain(
+        self, message: str, applicant: Dict[str, Any], model_name: str = None
+    ) -> Dict[str, Any]:
+        """Xử lý hội thoại Chatbot XAI: kết hợp What-If nội bộ và OpenAI-compatible API (xAI Grok)."""
+        msg = (message or "").strip()
+        msg_l = msg.lower()
+        if not model_name or model_name not in self.fitted_pipelines:
+            model_name = self.default_model
+
+        switched_model = None
+        for m in self.fitted_pipelines.keys():
+            if m.lower() in msg_l and any(k in msg_l for k in ["chuyển", "dùng", "đổi", "thử mô hình", "chọn"]):
+                model_name = m
+                switched_model = m
+                break
+
+        idx_match = re.search(r"#(\d+)", msg_l)
+        loaded_sample = None
+        if idx_match:
+            req_id = int(idx_match.group(1))
+            if req_id in self.X.index:
+                row = self.X.loc[req_id].to_dict()
+                for k in self.num_cols:
+                    row[k] = float(row[k])
+                applicant = row
+                actual_lbl = "Rủi ro (bad)" if self.y.loc[req_id] == 1 else "Tốt (good)"
+                loaded_sample = {"index": req_id, "actual": actual_lbl, "data": row}
+
+        base_res = self.predict_and_explain(applicant, model_name=model_name, include_lime=True)
+        suggestions = [
+            "Tại sao hồ sơ này được đánh giá như vậy?",
+            "Làm sao để cải thiện hồ sơ này?",
+            "Nếu giảm thời hạn xuống 12 tháng thì sao?",
+            "SHAP và LIME giải thích có khớp nhau không?",
+            "So sánh hiệu năng 4 mô hình?",
+        ]
+
+        # Ưu tiên xử lý trực tiếp lệnh mô phỏng What-If để trả kèm nút Áp dụng
+        whatif_updates = self._parse_what_if_from_text(msg_l)
+        if whatif_updates and any(k in msg_l for k in ["nếu", "giả sử", "thử", "giảm", "tăng", "sửa", "xuống", "lên", "bổ sung"]):
+            mod_applicant = dict(applicant)
+            mod_applicant.update(whatif_updates)
+            new_res = self.predict_and_explain(mod_applicant, model_name=model_name, include_lime=False)
+            delta_p = (new_res["prob_bad"] - base_res["prob_bad"]) * 100
+            change_desc = ", ".join(
+                f"{FEATURE_LABELS_VI.get(k, k)} → {self._format_value_vi(k, v)}"
+                for k, v in whatif_updates.items()
+            )
+            trend = "giảm" if delta_p < 0 else "tăng"
+            reply = (
+                f"**Kết quả mô phỏng What-If ({model_name}):**\n"
+                f"- Thay đổi giả định: **{change_desc}**\n"
+                f"- Xác suất rủi ro P(bad): **{base_res['prob_bad']:.1%}** → **{new_res['prob_bad']:.1%}** "
+                f"({trend} **{abs(delta_p):.2f}** điểm %)\n"
+                f"- Điểm tín dụng: **{base_res['credit_score']}** → **{new_res['credit_score']}/850**\n"
+                f"- Khuyến nghị mới: **{new_res['decision']}** (Mức rủi ro: **{new_res['risk_level']}**)."
+            )
+            return {
+                "reply": reply,
+                "suggestions": suggestions,
+                "proposed_data": mod_applicant,
+                "switched_model": switched_model,
+                "loaded_sample": loaded_sample,
+                "source": "Local What-If Simulator",
+            }
+
+        if loaded_sample and len(msg_l) < 28:
+            reply = (
+                f"Đã nạp **Hồ sơ #{loaded_sample['index']}** (Nhãn thực tế: *{loaded_sample['actual']}*) "
+                f"vào hệ thống với mô hình **{model_name}**:\n"
+                f"- Xác suất vỡ nợ: **{base_res['prob_bad']:.2%}** | Điểm tín dụng: **{base_res['credit_score']}/850**\n"
+                f"- Kết luận: **{base_res['decision']}**.\n"
+                f"Bạn có thể hỏi tiếp: *\"Tại sao hồ sơ này bị đánh giá như vậy?\"*"
+            )
+            return {
+                "reply": reply,
+                "suggestions": suggestions,
+                "switched_model": switched_model,
+                "loaded_sample": loaded_sample,
+                "source": "Local Sample Loader",
+            }
+
+        # Thử gọi API mở (xAI Grok / OpenRouter / Groq / Ollama) nếu đã bật và có key
+        api_reply, api_err = self._call_open_llm_api(msg, base_res, applicant, model_name)
+        if api_reply:
+            return {
+                "reply": api_reply,
+                "suggestions": suggestions,
+                "switched_model": switched_model,
+                "loaded_sample": loaded_sample,
+                "source": f"Open API ({self.llm_model})",
+            }
+
+        # Fallback về bộ giải thích nội bộ nếu không dùng API ngoài hoặc API gặp lỗi (vd 403 hết credit)
+        local_reply = self._local_chat_reply(msg_l, base_res, model_name)
+
+        return {
+            "reply": local_reply,
+            "suggestions": suggestions,
+            "switched_model": switched_model,
+            "loaded_sample": loaded_sample,
+            "api_notice": api_err,
+            "source": "XAI Nội bộ (Fallback)" if api_err else "XAI Nội bộ",
+        }
