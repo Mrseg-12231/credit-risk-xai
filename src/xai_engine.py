@@ -186,9 +186,35 @@ class CreditRiskEngine:
 
         self.llm_api_key: str = ""
         self.llm_base_url: str = "https://api.x.ai/v1"
-        self.llm_model: str = "grok-3-mini"
+        self.llm_model: str = "grok-4.3"
         self.use_external_llm: bool = True
+        self.llm_last_error: Optional[str] = None
         self._load_env_config()
+
+    # Các model Grok đời cũ đã ngừng hỗ trợ trên API xAI -> tự chuyển sang model hiện hành
+    _LEGACY_GROK_MODELS = {
+        "grok-beta", "grok-2", "grok-2-1212", "grok-2-mini",
+        "grok-3", "grok-3-mini", "grok-3-fast", "grok-3-mini-fast", "grok-code-fast-1",
+    }
+    _PREFERRED_GROK_MODELS = [
+        "grok-4.3",
+        "grok-4.7",
+        "grok-4.6",
+        "grok-4.5",
+        "grok-4.20-0309-non-reasoning",
+        "grok-4.20-0309-reasoning",
+    ]
+
+    @staticmethod
+    def _clean_env_value(value: str) -> str:
+        value = (value or "").strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1].strip()
+        return value
+
+    def _is_xai_base_url(self) -> bool:
+        host = self.llm_base_url.lower()
+        return "api.x.ai" in host or "api.grok.com" in host
 
     def _load_env_config(self):
         """Đọc cấu hình API mở từ biến môi trường hoặc tệp .env (không lưu cứng trong code)."""
@@ -199,10 +225,39 @@ class CreditRiskEngine:
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
-        self.llm_api_key = os.environ.get("XAI_API_KEY", "").strip()
-        self.llm_base_url = os.environ.get("XAI_BASE_URL", "https://api.x.ai/v1").strip().rstrip("/")
-        self.llm_model = os.environ.get("XAI_MODEL", "grok-3-mini").strip()
+                os.environ.setdefault(k.strip(), self._clean_env_value(v))
+        self.llm_api_key = self._clean_env_value(os.environ.get("XAI_API_KEY", ""))
+        self.llm_base_url = self._clean_env_value(
+            os.environ.get("XAI_BASE_URL", "https://api.x.ai/v1")
+        ).rstrip("/") or "https://api.x.ai/v1"
+        self.llm_model = self._clean_env_value(os.environ.get("XAI_MODEL", "grok-4.3")) or "grok-4.3"
+        if self._is_xai_base_url() and self.llm_model in self._LEGACY_GROK_MODELS:
+            self.llm_model = "grok-4.3"
+
+    def _save_env_config(self):
+        """Ghi cấu hình API hiện tại xuống .env để 'Lưu & Kiểm tra kết nối' có hiệu lực sau khi khởi động lại."""
+        env_path = self.root_dir / ".env"
+        managed = {
+            "XAI_API_KEY": self.llm_api_key,
+            "XAI_BASE_URL": self.llm_base_url,
+            "XAI_MODEL": self.llm_model,
+        }
+        kept: List[str] = []
+        if env_path.exists():
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    if stripped.split("=", 1)[0].strip() in managed:
+                        continue
+                kept.append(line)
+        while kept and not kept[-1].strip():
+            kept.pop()
+        if kept:
+            kept.append("")
+        kept.extend(f"{key}={value}" for key, value in managed.items())
+        env_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        for key, value in managed.items():
+            os.environ[key] = value
 
     def get_llm_status(self) -> Dict[str, Any]:
         """Trả về trạng thái kết nối API mở (che khóa bí mật)."""
@@ -214,52 +269,117 @@ class CreditRiskEngine:
             "base_url": self.llm_base_url,
             "model": self.llm_model,
             "enabled": self.use_external_llm,
+            "last_error": self.llm_last_error,
         }
 
     def _parse_http_error_vi(self, code: int, body: str) -> str:
         """Chuyển lỗi JSON từ API ngoài thành thông báo tiếng Việt gọn, chuyên nghiệp."""
         lower = body.lower()
-        if code == 403 and ("credit" in lower or "limit" in lower):
-            return "API ngoài hết credit / chạm giới hạn tháng (HTTP 403)"
+        if code == 403 and any(k in lower for k in ["credit", "spending limit", "quota", "billing"]):
+            return (
+                "Tài khoản xAI/nhà cung cấp đã hết credit hoặc chạm hạn mức chi tiêu tháng (HTTP 403). "
+                "Nạp credit hoặc tăng hạn mức tại console.x.ai → Billing → Credits, "
+                "hoặc đổi sang nhà cung cấp khác (Groq/OpenRouter/Ollama)."
+            )
+        if code == 403:
+            return "API từ chối truy cập (HTTP 403). Kiểm tra quyền của API key hoặc hạn mức tài khoản."
         if code == 401:
             return "API key không hợp lệ hoặc đã hết hạn (HTTP 401)"
-        if code == 400 and ("api key" in lower or "incorrect" in lower or "invalid" in lower):
+        if code == 400 and ("api key" in lower or "incorrect" in lower or "invalid api key" in lower):
             return "API key không hợp lệ hoặc không thuộc nhà cung cấp hiện tại (HTTP 400)"
+        if code == 404 or (
+            code == 400 and "model" in lower
+            and any(k in lower for k in ["not found", "does not exist", "invalid", "unknown", "no such", "not supported", "decommission"])
+        ):
+            return (
+                f"Model '{self.llm_model}' không tồn tại hoặc đã ngừng hỗ trợ (HTTP {code}). "
+                "Hãy chọn model mới hơn trong Cấu hình API."
+            )
         if code == 429:
             return "API vượt quá giới hạn tốc độ gọi (HTTP 429)"
         return f"Lỗi API ngoài (HTTP {code})"
 
+    def _list_models(self, timeout: int = 10) -> Tuple[List[str], Optional[str]]:
+        """Lấy danh sách model khả dụng từ endpoint /models; trả về (danh sách, thông báo lỗi)."""
+        if not self.llm_api_key:
+            return [], "Chưa nhập API key"
+        req = urllib.request.Request(
+            f"{self.llm_base_url}/models",
+            headers={"Authorization": f"Bearer {self.llm_api_key}", "User-Agent": "CreditXAI/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            return [str(m["id"]) for m in payload.get("data", []) if m.get("id")], None
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="ignore")
+            return [], self._parse_http_error_vi(e.code, body)
+        except Exception as e:
+            return [], f"Lỗi kết nối: {e}"
+
+    def _pick_available_model(self, available: List[str]) -> Optional[str]:
+        """Chọn model chat Grok khả dụng khi model đã cấu hình bị ngừng hỗ trợ."""
+        if not available or not self._is_xai_base_url():
+            return None
+        for preferred in self._PREFERRED_GROK_MODELS:
+            if preferred in available:
+                return preferred
+        media_keys = ("imagine", "image", "video", "voice", "audio", "tts", "whisper", "embed")
+        for model_id in available:
+            low = model_id.lower()
+            if low.startswith("grok") and not any(k in low for k in media_keys):
+                return model_id
+        return None
+
+    @staticmethod
+    def _is_model_not_found_error(code: Optional[int], body: str) -> bool:
+        if code == 404:
+            return True
+        if code != 400:
+            return False
+        lower = body.lower()
+        return "model" in lower and any(
+            k in lower for k in ["not found", "does not exist", "invalid", "unknown", "no such", "not supported", "decommission"]
+        )
+
     def set_llm_config(
         self, api_key: Optional[str], base_url: Optional[str], model: Optional[str], enabled: bool = True
     ) -> Dict[str, Any]:
-        """Cập nhật cấu hình OpenAI-compatible API và kiểm tra kết nối /models."""
+        """Cập nhật cấu hình OpenAI-compatible API, kiểm tra kết nối /models và lưu vào .env."""
+        save_needed = False
         if api_key is not None and api_key.strip():
             self.llm_api_key = api_key.strip()
+            save_needed = True
         if base_url is not None and base_url.strip():
             self.llm_base_url = base_url.strip().rstrip("/")
+            save_needed = True
         if model is not None and model.strip():
             self.llm_model = model.strip()
+            save_needed = True
         self.use_external_llm = bool(enabled)
 
         test_ok = False
         test_msg = "Chưa nhập API key"
         if self.llm_api_key:
-            req = urllib.request.Request(
-                f"{self.llm_base_url}/models",
-                headers={"Authorization": f"Bearer {self.llm_api_key}", "User-Agent": "CreditXAI/1.0"},
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                    avail = [m.get("id") for m in payload.get("data", [])][:8]
-                    test_ok = True
-                    test_msg = f"Kết nối thành công! Models sẵn có: {', '.join(avail) if avail else self.llm_model}"
-            except urllib.error.HTTPError as e:
-                body = e.read().decode("utf-8", errors="ignore")
-                test_msg = self._parse_http_error_vi(e.code, body)
-            except Exception as e:
-                test_msg = f"Lỗi kết nối: {e}"
+            avail, list_err = self._list_models(timeout=10)
+            if list_err:
+                test_msg = list_err
+                self.llm_last_error = list_err
+            else:
+                test_ok = True
+                self.llm_last_error = None
+                shown = avail[:8]
+                test_msg = f"Kết nối thành công! Models sẵn có: {', '.join(shown) if shown else self.llm_model}"
+                if avail and self.llm_model not in avail:
+                    suggestion = self._pick_available_model(avail)
+                    if suggestion:
+                        test_msg += (
+                            f" Lưu ý: model '{self.llm_model}' không có trong danh sách, "
+                            f"nên dùng '{suggestion}'."
+                        )
 
+        if save_needed:
+            self._save_env_config()
         return {**self.get_llm_status(), "test_ok": test_ok, "test_message": test_msg}
 
     def retrain_from_openml(self) -> Dict[str, Any]:
@@ -862,18 +982,46 @@ class CreditRiskEngine:
             f"Bảng so sánh 4 mô hình (German Credit - 1000 hồ sơ):\n{bench_summary}"
         )
 
-        body = json.dumps(
-            {
-                "model": self.llm_model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_msg},
-                ],
-                "temperature": 0.2,
-                "max_tokens": 550,
-            }
-        ).encode("utf-8")
+        payload: Dict[str, Any] = {
+            "model": self.llm_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_msg},
+            ],
+            "temperature": 0.2,
+            "max_tokens": 550,
+        }
+        # Tối ưu cho các model Grok mới: tắt/giảm reasoning để phản hồi nhanh và không bị cắt vì max_tokens
+        if self._is_xai_base_url():
+            if self.llm_model.startswith("grok-4.3"):
+                payload["reasoning_effort"] = "none"
+            elif self.llm_model.startswith(("grok-4.5", "grok-4.6", "grok-4.7")):
+                payload["reasoning_effort"] = "low"
 
+        content, err, code, err_body = self._openai_chat_completion(payload)
+
+        # Model cũ/ngừng hỗ trợ: tự dò model chat khả dụng rồi thử lại 1 lần
+        if err and self._is_model_not_found_error(code, err_body) and self._is_xai_base_url():
+            avail, _ = self._list_models(timeout=8)
+            fallback = self._pick_available_model(avail)
+            if fallback and fallback != self.llm_model:
+                self.llm_model = fallback
+                payload["model"] = fallback
+                content, err, code, err_body = self._openai_chat_completion(payload)
+                if content:
+                    self._save_env_config()
+
+        if content:
+            self.llm_last_error = None
+            return content, None
+        self.llm_last_error = err
+        return None, err
+
+    def _openai_chat_completion(
+        self, payload: Dict[str, Any], timeout: int = 45
+    ) -> Tuple[Optional[str], Optional[str], Optional[int], str]:
+        """Gửi yêu cầu /chat/completions và trả về (nội dung, lỗi tiếng Việt, mã HTTP, body lỗi gốc)."""
+        body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             f"{self.llm_base_url}/chat/completions",
             data=body,
@@ -885,15 +1033,19 @@ class CreditRiskEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                content = data["choices"][0]["message"]["content"].strip()
-                return content, None
+            choices = data.get("choices") or []
+            message = (choices[0].get("message") or {}) if choices else {}
+            content = str(message.get("content") or "").strip()
+            if not content:
+                return None, "API trả về nội dung rỗng", None, ""
+            return content, None, None, ""
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
-            return None, self._parse_http_error_vi(e.code, err_body)
+            return None, self._parse_http_error_vi(e.code, err_body), e.code, err_body
         except Exception as e:
-            return None, f"Không kết nối được API mở ({e})"
+            return None, f"Không kết nối được API mở ({e})", None, ""
 
     def _query_dataset_from_text(
         self, msg_l: str, model_name: str

@@ -19,3 +19,7 @@ cd C:\Users\Admin\.gemini\antigravity\scratch\credit-risk-xai
 python app.py
 ```
 Sau đó mở trình duyệt tại: `http://127.0.0.1:5000`
+
+## Lưu ý kết nối Chatbot API
+- xAI Grok API là dịch vụ trả phí trả trước. Nếu tài khoản hết credit hoặc chạm hạn mức chi tiêu tháng, API trả về HTTP 403 và chatbot tự động fallback sang **XAI Nội bộ**. Nạp credit / tăng hạn mức tại `console.x.ai → Billing → Credits` để dùng Grok (`grok-4.3`).
+- Có thể đổi nhà cung cấp tương thích OpenAI ngay trong tab Chatbot → **Cấu hình API Mở** (Groq Free: `https://api.groq.com/openai/v1` + `openai/gpt-oss-120b`, OpenRouter, Ollama Local). Cấu hình được lưu vào `.env` và tự kiểm tra kết nối khi bấm **Lưu & Kiểm tra kết nối**.

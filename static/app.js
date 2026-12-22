@@ -725,6 +725,7 @@ async function sendChatMessage(text) {
       source: res.source,
       api_notice: res.api_notice,
     });
+    if (res.api_notice) await loadLlmStatus();
     if (res.suggestions) renderChatSuggestions(res.suggestions);
   } finally {
     sendBtn.disabled = false;
@@ -740,9 +741,17 @@ async function loadLlmStatus() {
   const badge = document.getElementById("llmStatusBadge");
   const sideMeta = document.getElementById("sidebarApiMeta");
   if (s.configured) {
-    badge.className = "pill pill-info";
-    badge.textContent = `API: ${s.model} (${s.masked_key})`;
-    sideMeta.textContent = `API: ${s.model}`;
+    if (s.last_error) {
+      badge.className = "pill pill-rejected";
+      badge.textContent = `API lỗi: ${s.model}`;
+      badge.title = s.last_error;
+      sideMeta.textContent = "API lỗi • dùng XAI Nội bộ";
+    } else {
+      badge.className = "pill pill-info";
+      badge.textContent = `API: ${s.model} (${s.masked_key})`;
+      badge.title = "";
+      sideMeta.textContent = `API: ${s.model}`;
+    }
   } else {
     badge.className = "pill pill-neutral";
     badge.textContent = "Chế độ Nội bộ";
