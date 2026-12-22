@@ -565,7 +565,7 @@ function renderBatchResult(batch) {
 function exportBatchCsv() {
   if (!CURRENT_BATCH || !CURRENT_BATCH.rows.length) return;
   const headers = [
-    "application_code", "full_name", "cccd", "phone", "address", "submitted_date",
+    "application_code", "full_name", "cccd", "phone", "email", "address", "submitted_date",
     "purpose_vi", "job_vi", "duration", "credit_amount", "age",
     "prob_bad", "credit_score", "decision", "actual",
   ];
@@ -818,10 +818,10 @@ function initChatWelcome() {
   renderChatSuggestions([
     "Tại sao hồ sơ này được đánh giá như vậy?",
     "Thông tin người nộp hồ sơ này là ai?",
-    "Danh sách các hồ sơ nợ xấu",
-    "Hồ sơ nào đã trả đúng hạn?",
+    "Thống kê hồ sơ phê duyệt và từ chối",
+    "Danh sách hồ sơ được phê duyệt",
+    "Danh sách hồ sơ nợ xấu",
     "Những yếu tố nào ảnh hưởng mạnh nhất đến rủi ro?",
-    "Quy trình huấn luyện và lý do dùng XAI?",
   ]);
 }
 

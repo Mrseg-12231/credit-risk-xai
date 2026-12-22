@@ -20,6 +20,12 @@ python app.py
 ```
 Sau đó mở trình duyệt tại: `http://127.0.0.1:5000`
 
+## Trợ lý Chatbot XAI & Thông tin Người nộp
+
+- Chatbot được cung cấp đầy đủ **thông tin người nộp hồ sơ hiện tại** (Họ tên, CCCD/CMND, SĐT, Email, Địa chỉ, Ngày nộp, Mã hồ sơ) và **toàn bộ 20 đặc trưng** của hồ sơ khi gọi API mở; câu hỏi về người nộp được trả lời trực tiếp từ dữ liệu nội bộ nên không phụ thuộc API hay bịa thông tin.
+- Hỗ trợ truy vấn/thống kê theo quyết định mô hình: *"Thống kê hồ sơ phê duyệt và từ chối"*, *"Danh sách hồ sơ được phê duyệt"*, *"Danh sách hồ sơ bị từ chối"* — kết quả kèm Mã hồ sơ, Họ tên, CCCD, SĐT, Địa chỉ của người nộp.
+- Khi tải lên CSV Batch có các cột định danh (`full_name`, `cccd`, `phone`, `email`, `address`, `submitted_date`, `application_code`), hệ thống ưu tiên hiển thị thông tin người nộp từ file CSV.
+
 ## Lưu ý kết nối Chatbot API
 - xAI Grok API là dịch vụ trả phí trả trước. Nếu tài khoản hết credit hoặc chạm hạn mức chi tiêu tháng, API trả về HTTP 403 và chatbot tự động fallback sang **XAI Nội bộ**. Nạp credit / tăng hạn mức tại `console.x.ai → Billing → Credits` để dùng Grok (`grok-4.3`).
 - Có thể đổi nhà cung cấp tương thích OpenAI ngay trong tab Chatbot → **Cấu hình API Mở** (Groq Free: `https://api.groq.com/openai/v1` + `openai/gpt-oss-120b`, OpenRouter, Ollama Local). Cấu hình được lưu vào `.env` và tự kiểm tra kết nối khi bấm **Lưu & Kiểm tra kết nối**.
