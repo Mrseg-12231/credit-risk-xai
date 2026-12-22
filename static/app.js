@@ -620,7 +620,10 @@ function addChatBubble(role, text, extra = {}) {
   if (extra.api_notice) {
     const notice = document.createElement("div");
     notice.className = "chat-notice-pill";
-    notice.textContent = `${extra.api_notice} • Đang dùng XAI Nội bộ`;
+    const visibleNotice = extra.api_notice.includes("HTTP 400")
+      ? "API key không hợp lệ hoặc không thuộc nhà cung cấp hiện tại (HTTP 400)"
+      : extra.api_notice;
+    notice.textContent = `${visibleNotice} • Đang dùng XAI Nội bộ`;
     div.appendChild(notice);
     div.appendChild(document.createElement("br"));
   }

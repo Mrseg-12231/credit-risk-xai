@@ -223,6 +223,8 @@ class CreditRiskEngine:
             return "API ngoài hết credit / chạm giới hạn tháng (HTTP 403)"
         if code == 401:
             return "API key không hợp lệ hoặc đã hết hạn (HTTP 401)"
+        if code == 400 and ("api key" in lower or "incorrect" in lower or "invalid" in lower):
+            return "API key không hợp lệ hoặc không thuộc nhà cung cấp hiện tại (HTTP 400)"
         if code == 429:
             return "API vượt quá giới hạn tốc độ gọi (HTTP 429)"
         return f"Lỗi API ngoài (HTTP {code})"
