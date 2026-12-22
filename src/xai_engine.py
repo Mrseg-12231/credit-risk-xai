@@ -991,12 +991,15 @@ class CreditRiskEngine:
             "temperature": 0.2,
             "max_tokens": 550,
         }
-        # Tối ưu cho các model Grok mới: tắt/giảm reasoning để phản hồi nhanh và không bị cắt vì max_tokens
+        # Tối ưu reasoning theo nhà cung cấp để phản hồi nhanh và không bị cắt vì max_tokens
         if self._is_xai_base_url():
             if self.llm_model.startswith("grok-4.3"):
                 payload["reasoning_effort"] = "none"
             elif self.llm_model.startswith(("grok-4.5", "grok-4.6", "grok-4.7")):
                 payload["reasoning_effort"] = "low"
+        elif "api.groq.com" in self.llm_base_url.lower() and "gpt-oss" in self.llm_model.lower():
+            # Groq GPT-OSS mặc định reasoning mạnh, có thể "ăn" hết max_tokens khiến content rỗng
+            payload["reasoning_effort"] = "low"
 
         content, err, code, err_body = self._openai_chat_completion(payload)
 

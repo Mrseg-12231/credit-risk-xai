@@ -21,7 +21,8 @@ checks = [
         json.dumps({
             "model": config.get("XAI_MODEL", "grok-4.3"),
             "messages": [{"role": "user", "content": "Xin chao"}],
-            "max_tokens": 20,
+            "max_tokens": 120,
+            "reasoning_effort": "low",
         }).encode("utf-8"),
     ),
 ]
