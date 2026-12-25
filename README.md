@@ -17,23 +17,28 @@
 
 ## Cách khởi chạy phần mềm
 
-### 1. Chạy trực tiếp file Desktop `.exe` (không cần cài Python)
+> **Chỉ cần chọn MỘT trong hai cách bên dưới** — không phải chạy đồng thời cả `.exe` lẫn `python app.py`.
+> - **Người dùng cuối / demo / nộp bài:** chọn Cách 1 — mở `CreditXAI.exe`, không cần cài Python hay chạy lệnh nào khác.
+> - **Lập trình viên / cần sửa mã nguồn:** chọn Cách 2 — chạy `python app.py` rồi mở trình duyệt.
+
+### Cách 1 — Chạy trực tiếp file Desktop `.exe` (không cần cài Python)
 > Lưu ý: `dist/CreditXAI.exe` (~150 MB) không được lưu trong Git do vượt giới hạn 100 MB/tệp của GitHub. Hãy đóng gói bằng `build_exe.bat` (hoặc tải bản phát hành nếu có), sau đó chạy tệp `CreditXAI.exe` đã build.
 
-Mở tệp `dist\CreditXAI.exe` — ứng dụng tự động khởi chạy máy chủ nội bộ, hiển thị màn hình khởi động và mở giao diện trong cửa sổ desktop riêng (Edge WebView2, tự fallback sang trình duyệt nếu máy chưa có WebView2).
+Tệp `.exe` đã đóng gói sẵn Python + Flask/Waitress + XAI Engine + giao diện bên trong. Khi mở `dist\CreditXAI.exe`, ứng dụng tự khởi chạy máy chủ nội bộ, hiển thị màn hình khởi động và mở giao diện trong cửa sổ desktop riêng (Edge WebView2, tự fallback sang trình duyệt nếu máy chưa có WebView2) — **không cần chạy `python app.py` song song**.
 
 - Tệp cấu hình `.env` (khóa API Chatbot mở) và dữ liệu cập nhật từ OpenML sẽ được lưu ngay cạnh `CreditXAI.exe`.
 - Có thể chạy kèm cờ `CreditXAI.exe --browser` nếu muốn mở bằng trình duyệt mặc định.
 - Nhật ký khởi động được ghi tại `creditxai.log` cùng thư mục với `CreditXAI.exe`.
 
-Để đóng gói lại sau khi chỉnh sửa mã nguồn:
+Chỉ cần đóng gói lại khi bạn đã sửa mã nguồn và muốn tạo bản `.exe` mới:
 ```powershell
 .\build_exe.bat
 # hoặc
 .\.venv-build\Scripts\python.exe build_exe.py
 ```
 
-### 2. Chạy từ mã nguồn Python
+### Cách 2 — Chạy từ mã nguồn Python (dành cho phát triển)
+Cách này không cần build hay mở `.exe`; Flask tự phục vụ giao diện tại cổng 5000:
 ```powershell
 cd credit-risk-xai   # thư mục gốc dự án
 python app.py
