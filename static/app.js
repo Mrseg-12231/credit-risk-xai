@@ -20,6 +20,100 @@ let APP_META = null;
 let CURRENT_BATCH = null;
 let CURRENT_BATCH_FILTER = "all";
 let SLIDER_TIMER = null;
+let SERVER_TIME_OFFSET_MS = 0;
+let SERVER_TODAY = "";
+let SERVER_TIME_SOURCE = "system_clock";
+let SERVER_TIME_HOST = "";
+let CLOCK_TIMER = null;
+let CLOCK_RESYNC_TIMER = null;
+
+function formatVnClock(dateObj) {
+  try {
+    const weekday = new Intl.DateTimeFormat("vi-VN", {
+      timeZone: "Asia/Ho_Chi_Minh",
+      weekday: "long",
+    }).format(dateObj);
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Ho_Chi_Minh",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).formatToParts(dateObj);
+    const get = (t) => parts.find((p) => p.type === t)?.value || "00";
+    const dd = get("day");
+    const mm = get("month");
+    const yyyy = get("year");
+    const hh = get("hour");
+    const mi = get("minute");
+    const ss = get("second");
+    return {
+      dateIso: `${yyyy}-${mm}-${dd}`,
+      dateVi: `${dd}/${mm}/${yyyy}`,
+      timeHms: `${hh}:${mi}:${ss}`,
+      formatted: `${weekday}, ${dd}/${mm}/${yyyy} ${hh}:${mi}:${ss} (UTC+7)`,
+    };
+  } catch {
+    const vn = new Date(dateObj.getTime() + 7 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    const dateIso = `${vn.getUTCFullYear()}-${pad(vn.getUTCMonth() + 1)}-${pad(vn.getUTCDate())}`;
+    const dateVi = `${pad(vn.getUTCDate())}/${pad(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()}`;
+    const timeHms = `${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())}:${pad(vn.getUTCSeconds())}`;
+    return { dateIso, dateVi, timeHms, formatted: `${dateVi} ${timeHms} (UTC+7)` };
+  }
+}
+
+function updateLiveClockUi() {
+  const nowSynced = new Date(Date.now() + SERVER_TIME_OFFSET_MS);
+  const f = formatVnClock(nowSynced);
+  SERVER_TODAY = f.dateIso;
+  const pill = document.getElementById("liveClockPill");
+  if (pill) {
+    pill.textContent = f.formatted;
+    const isNet = SERVER_TIME_SOURCE === "network_http_sync";
+    pill.classList.toggle("offline", !isNet);
+    pill.title = isNet
+      ? `Đã đồng bộ thời gian chuẩn qua ${SERVER_TIME_HOST || "HTTP Date"}`
+      : "Đang dùng đồng hồ hệ thống (chưa đồng bộ mạng)";
+  }
+  const sideClock = document.getElementById("sidebarClockMeta");
+  if (sideClock) {
+    const srcTag = SERVER_TIME_SOURCE === "network_http_sync" ? "Đồng bộ mạng" : "Giờ OS";
+    sideClock.textContent = `${f.dateVi} ${f.timeHms} • ${srcTag}`;
+  }
+}
+
+function applyServerTime(serverTime) {
+  if (!serverTime || !serverTime.epoch_ms) return;
+  SERVER_TIME_OFFSET_MS = Number(serverTime.epoch_ms) - Date.now();
+  SERVER_TODAY = serverTime.date_iso || SERVER_TODAY;
+  SERVER_TIME_SOURCE = serverTime.source || "system_clock";
+  SERVER_TIME_HOST = serverTime.synced_from || "";
+  updateLiveClockUi();
+}
+
+async function syncServerTime(force = false) {
+  try {
+    const r = await fetch(force ? "/api/time?sync=1" : "/api/time", { cache: "no-store" });
+    if (r.ok) {
+      applyServerTime(await r.json());
+    }
+  } catch {
+    updateLiveClockUi();
+  }
+}
+
+function startLiveClock(initialServerTime = null) {
+  if (initialServerTime) applyServerTime(initialServerTime);
+  else updateLiveClockUi();
+  if (CLOCK_TIMER) clearInterval(CLOCK_TIMER);
+  CLOCK_TIMER = setInterval(updateLiveClockUi, 1000);
+  if (CLOCK_RESYNC_TIMER) clearInterval(CLOCK_RESYNC_TIMER);
+  CLOCK_RESYNC_TIMER = setInterval(() => syncServerTime(true), 10 * 60 * 1000);
+}
 
 function switchTab(tabId) {
   document.querySelectorAll(".nav-item").forEach((b) => {
@@ -231,7 +325,7 @@ function fillProfileData(profile) {
   setVal("profPhone", p.phone || "");
   setVal("profEmail", p.email || "");
   setVal("profAddress", p.address || "");
-  setVal("profDate", p.submitted_date || "2026-12-21");
+  setVal("profDate", p.submitted_date || SERVER_TODAY || formatVnClock(new Date(Date.now() + SERVER_TIME_OFFSET_MS)).dateIso);
   const badge = document.getElementById("profCodeBadge");
   if (badge) badge.textContent = p.application_code || "HS-NEW";
   const ctxName = document.getElementById("chatCtxName");
@@ -740,17 +834,29 @@ async function loadLlmStatus() {
   document.getElementById("llmModel").value = s.model || "";
   const badge = document.getElementById("llmStatusBadge");
   const sideMeta = document.getElementById("sidebarApiMeta");
+  const testOut = document.getElementById("llmTestResult");
+  const providerLabel = s.provider || "API";
+  const saveTitle = s.auto_saved
+    ? ` • Đã tự động lưu (${s.masked_key})`
+    : "";
   if (s.configured) {
     if (s.last_error) {
       badge.className = "pill pill-rejected";
-      badge.textContent = `API lỗi: ${s.model}`;
-      badge.title = s.last_error;
-      sideMeta.textContent = "API lỗi • dùng XAI Nội bộ";
+      badge.textContent = `${s.is_gemini ? "Gemini lỗi" : "API lỗi"}: ${s.model}`;
+      badge.title = `${s.last_error}${saveTitle}`;
+      sideMeta.textContent = `${providerLabel} lỗi • dùng XAI Nội bộ`;
     } else {
       badge.className = "pill pill-info";
-      badge.textContent = `API: ${s.model} (${s.masked_key})`;
-      badge.title = "";
-      sideMeta.textContent = `API: ${s.model}`;
+      badge.textContent = s.is_gemini
+        ? `Gemini Manager: ${s.model} (${s.masked_key})`
+        : `API: ${s.model} (${s.masked_key})`;
+      badge.title = `${providerLabel} (${s.base_url})${saveTitle}`;
+      sideMeta.textContent = `${providerLabel}: ${s.model}`;
+    }
+    if (s.auto_saved && testOut && !testOut.textContent.trim()) {
+      testOut.style.color = "var(--success)";
+      testOut.textContent = `Đã tự động lưu (${s.masked_key})`;
+      testOut.title = (s.saved_paths || []).join("\n") || s.primary_config_path || "";
     }
   } else {
     badge.className = "pill pill-neutral";
@@ -759,12 +865,17 @@ async function loadLlmStatus() {
   }
 }
 
-async function saveLlmConfig() {
+let LLM_AUTOSAVE_TIMER = null;
+
+async function saveLlmConfig(options = {}) {
+  const { testConnection = true, silent = false } = options;
   const btn = document.getElementById("btnSaveLlm");
   const out = document.getElementById("llmTestResult");
-  btn.disabled = true;
+  const keyInput = document.getElementById("llmApiKey");
+  const submittedKey = keyInput.value;
+  if (!silent) btn.disabled = true;
   out.style.color = "var(--muted)";
-  out.textContent = "Đang kiểm tra kết nối...";
+  out.textContent = testConnection ? "Đang lưu & kiểm tra kết nối..." : "Đang tự động lưu cấu hình...";
   try {
     const resp = await fetch("/api/llm-config", {
       method: "POST",
@@ -772,17 +883,23 @@ async function saveLlmConfig() {
       body: JSON.stringify({
         base_url: document.getElementById("llmBaseUrl").value,
         model: document.getElementById("llmModel").value,
-        api_key: document.getElementById("llmApiKey").value,
+        api_key: submittedKey,
         enabled: true,
+        test_connection: testConnection,
       }),
     });
     const res = await resp.json();
-    document.getElementById("llmApiKey").value = "";
+    if (submittedKey.trim() && keyInput.value === submittedKey) {
+      keyInput.value = "";
+    }
     out.style.color = res.test_ok ? "var(--success)" : "var(--danger)";
-    out.textContent = res.test_message || "";
+    out.textContent = res.test_message || (res.saved ? "Đã tự động lưu cấu hình API." : "");
+    if (res.saved_paths && res.saved_paths.length) {
+      out.title = res.saved_paths.join("\n");
+    }
     await loadLlmStatus();
   } finally {
-    btn.disabled = false;
+    if (!silent) btn.disabled = false;
   }
 }
 
@@ -813,9 +930,10 @@ function initChatWelcome() {
   box.innerHTML = "";
   addChatBubble(
     "bot",
-    "Xin chào! Tôi là **Trợ lý Chatbot XAI**. Hãy chọn câu hỏi gợi ý bên dưới hoặc nhập câu hỏi bất kỳ để phân tích **SHAP**, **LIME** và mô phỏng **What-If** trên hồ sơ hiện tại."
+    "Xin chào! Tôi là **Trợ lý AI Quản trị & Thẩm định Rủi ro CreditXAI** do **Google Gemini** phụ trách, kết hợp đồng bộ **thời gian thực tế (UTC+7)** và dữ liệu **SHAP/LIME/What-If** chính xác từ hệ thống. Hãy chọn câu hỏi gợi ý bên dưới hoặc nhập câu hỏi bất kỳ."
   );
   renderChatSuggestions([
+    "Hôm nay là ngày mấy và tổng quan danh mục rủi ro hiện tại?",
     "Tại sao hồ sơ này được đánh giá như vậy?",
     "Thông tin người nộp hồ sơ này là ai?",
     "Thống kê hồ sơ phê duyệt và từ chối",
@@ -834,6 +952,7 @@ async function initApp() {
 
   const resp = await fetch("/api/metadata");
   APP_META = await resp.json();
+  startLiveClock(APP_META.server_time);
 
   const modelSel = document.getElementById("modelSelect");
   const batchSel = document.getElementById("batchModelSelect");
@@ -907,11 +1026,28 @@ async function initApp() {
     sendChatMessage(document.getElementById("chatInput").value);
   });
   document.getElementById("btnClearChat").addEventListener("click", initChatWelcome);
-  document.getElementById("btnSaveLlm").addEventListener("click", saveLlmConfig);
+  document.getElementById("btnSaveLlm").addEventListener("click", () => saveLlmConfig({ testConnection: true }));
+  const scheduleKeyAutoSave = () => {
+    clearTimeout(LLM_AUTOSAVE_TIMER);
+    const val = document.getElementById("llmApiKey").value.trim();
+    if (val.length < 10) return;
+    LLM_AUTOSAVE_TIMER = setTimeout(() => {
+      saveLlmConfig({ testConnection: true, silent: true });
+    }, 650);
+  };
+  document.getElementById("llmApiKey").addEventListener("input", scheduleKeyAutoSave);
+  document.getElementById("llmApiKey").addEventListener("paste", () => setTimeout(scheduleKeyAutoSave, 0));
+  document.getElementById("llmApiKey").addEventListener("change", scheduleKeyAutoSave);
+  ["llmBaseUrl", "llmModel"].forEach((id) => {
+    document.getElementById(id).addEventListener("change", () => {
+      saveLlmConfig({ testConnection: false, silent: true });
+    });
+  });
   document.querySelectorAll(".provider-presets .chip-btn").forEach((b) => {
     b.addEventListener("click", () => {
       document.getElementById("llmBaseUrl").value = b.dataset.url;
       document.getElementById("llmModel").value = b.dataset.model;
+      saveLlmConfig({ testConnection: false, silent: true });
     });
   });
 

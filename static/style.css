@@ -136,6 +136,38 @@ body {
   color: var(--muted);
   font-weight: 600;
 }
+.clock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--success-bg);
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.clock-pill::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.8);
+  flex-shrink: 0;
+}
+.clock-pill.offline {
+  background: var(--warning-bg);
+  border-color: #fde68a;
+  color: #92400e;
+}
+.clock-pill.offline::before {
+  background: #f59e0b;
+  box-shadow: none;
+}
 
 .topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .model-picker-wrap {

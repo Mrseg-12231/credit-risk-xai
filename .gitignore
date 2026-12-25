@@ -2,3 +2,8 @@
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+.venv-build/
+build/
+dist/
+creditxai.log
+.creditxai_port

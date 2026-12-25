@@ -50,6 +50,7 @@
             <span style="font-weight: 600;">Engine Sẵn sàng</span>
           </div>
           <div class="status-meta" id="sidebarDatasetMeta">German Credit • 1.000 hồ sơ</div>
+          <div class="status-meta" id="sidebarClockMeta">Giờ thực tế: đang đồng bộ...</div>
           <div class="status-meta" id="sidebarApiMeta">API: đang kiểm tra...</div>
         </div>
       </div>
@@ -61,6 +62,7 @@
       <header class="topbar">
         <div class="topbar-left">
           <h1 id="pageTitle">Thẩm định Tín dụng &amp; Giải thích XAI</h1>
+          <span class="clock-pill" id="liveClockPill" title="Thời gian thực tế chuẩn (UTC+7)">Đang đồng bộ giờ...</span>
           <span class="crumb-pill" id="sampleActualHint">Đang tải hồ sơ mẫu...</span>
         </div>
         <div class="topbar-actions">
@@ -128,7 +130,7 @@
               </div>
               <div class="form-field">
                 <label for="profDate">Ngày nộp hồ sơ</label>
-                <input type="text" id="profDate" placeholder="2026-12-01" />
+                <input type="text" id="profDate" placeholder="YYYY-MM-DD" />
               </div>
             </div>
           </div>
@@ -248,8 +250,8 @@
             <div class="card chat-main-card">
               <div class="card-head">
                 <div>
-                  <h3>Trợ lý AI Thẩm định Rủi ro Tín dụng (Chatbot XAI)</h3>
-                  <p class="card-sub">Giải thích lý do từ chối/duyệt dựa trên SHAP/LIME, tra cứu thông tin người nộp, thống kê hồ sơ phê duyệt/từ chối, thử giả định What-If hoặc chuyển hồ sơ (vd: #234)</p>
+                  <h3>Trợ lý AI Quản trị &amp; Thẩm định Rủi ro (Google Gemini + XAI)</h3>
+                  <p class="card-sub">Google Gemini phụ trách quản lý &amp; cung cấp thông tin thời gian thực chuẩn xác: giải thích SHAP/LIME, tra cứu người nộp, thống kê phê duyệt/từ chối, thử giả định What-If hoặc chuyển hồ sơ (vd: #234)</p>
                 </div>
                 <div style="display: flex; gap: 8px; align-items: center;">
                   <span id="llmStatusBadge" class="pill pill-info">API: ...</span>
@@ -283,8 +285,9 @@
                 <div class="card-head">
                   <h3>Cấu hình API Mở (LLM)</h3>
                 </div>
-                <p class="card-sub">Chọn nhanh nhà cung cấp tương thích OpenAI hoặc nhập key riêng (tự động fallback XAI nội bộ nếu lỗi)</p>
+                <p class="card-sub">Chọn nhanh nhà cung cấp hoặc dán API key — hệ thống tự động lưu vào máy (fallback XAI nội bộ nếu lỗi).</p>
                 <div class="provider-presets">
+                  <button type="button" class="chip-btn" data-url="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-3.5-flash-lite">Google Gemini</button>
                   <button type="button" class="chip-btn" data-url="https://api.x.ai/v1" data-model="grok-4.3">xAI Grok</button>
                   <button type="button" class="chip-btn" data-url="https://api.groq.com/openai/v1" data-model="openai/gpt-oss-120b">Groq (Free)</button>
                   <button type="button" class="chip-btn" data-url="https://openrouter.ai/api/v1" data-model="z-ai/glm-5.3:free">OpenRouter</button>
@@ -292,15 +295,15 @@
                 </div>
                 <div class="form-field" style="margin-bottom: 8px;">
                   <label for="llmBaseUrl">Base URL</label>
-                  <input type="text" id="llmBaseUrl" placeholder="https://api.x.ai/v1" />
+                  <input type="text" id="llmBaseUrl" placeholder="https://generativelanguage.googleapis.com/v1beta/openai" />
                 </div>
                 <div class="form-field" style="margin-bottom: 8px;">
                   <label for="llmModel">Model ID</label>
-                  <input type="text" id="llmModel" placeholder="grok-4.3" />
+                  <input type="text" id="llmModel" placeholder="gemini-3.5-flash-lite" />
                 </div>
                 <div class="form-field" style="margin-bottom: 10px;">
-                  <label for="llmApiKey">API Key mới (để trống nếu giữ .env)</label>
-                  <input type="password" id="llmApiKey" placeholder="xai-... / gsk_... / sk-or-..." autocomplete="off" />
+                  <label for="llmApiKey">API Key mới (tự động lưu khi nhập/dán)</label>
+                  <input type="password" id="llmApiKey" placeholder="AQ.... / AIza... / xai-... / gsk_..." autocomplete="off" />
                 </div>
                 <button type="button" id="btnSaveLlm" class="btn-primary-sm" style="width: 100%;">Lưu &amp; Kiểm tra kết nối</button>
                 <div id="llmTestResult" class="llm-test-note"></div>

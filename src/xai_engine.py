@@ -3,10 +3,14 @@ Engine đánh giá rủi ro tín dụng và giải thích XAI thời gian thực
 Tái sử dụng pipeline chuẩn từ src/credit_risk_pipeline.py.
 """
 
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.error
 import urllib.request
@@ -144,14 +148,108 @@ def _ascii_slug(name: str) -> str:
     return "".join(parts[-2:]) if len(parts) >= 2 else "".join(parts)
 
 
+VN_TZ = timezone(timedelta(hours=7))
+_WEEKDAYS_VI = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"]
+_TIME_SYNC_LOCK = threading.Lock()
+_TIME_SYNC_STATE: Dict[str, Any] = {
+    "offset_sec": 0.0,
+    "synced_monotonic": 0.0,
+    "source": "system_clock",
+    "synced_from": "Đồng hồ hệ thống",
+}
+_TIME_SYNC_TTL_SEC = 900.0
+_TIME_SYNC_HOSTS = (
+    "https://www.google.com",
+    "https://cloudflare.com",
+    "https://generativelanguage.googleapis.com",
+)
+
+
+def sync_network_time(force: bool = False) -> Dict[str, Any]:
+    """Đồng bộ độ lệch thời gian thực tế qua HTTP Date header (cache 15 phút, fallback đồng hồ OS)."""
+    now_mono = time.monotonic()
+    with _TIME_SYNC_LOCK:
+        if (
+            not force
+            and _TIME_SYNC_STATE["synced_monotonic"] > 0.0
+            and (now_mono - _TIME_SYNC_STATE["synced_monotonic"]) < _TIME_SYNC_TTL_SEC
+        ):
+            return dict(_TIME_SYNC_STATE)
+
+    synced = False
+    new_offset = 0.0
+    new_host = "Đồng hồ hệ thống"
+    for url in _TIME_SYNC_HOSTS:
+        try:
+            req = urllib.request.Request(
+                url,
+                method="HEAD",
+                headers={"User-Agent": "CreditXAI/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                date_hdr = resp.headers.get("Date")
+            if date_hdr:
+                remote_dt = parsedate_to_datetime(date_hdr)
+                if remote_dt.tzinfo is None:
+                    remote_dt = remote_dt.replace(tzinfo=timezone.utc)
+                new_offset = remote_dt.astimezone(timezone.utc).timestamp() - time.time()
+                new_host = url.replace("https://", "").split("/")[0]
+                synced = True
+                break
+        except Exception:
+            continue
+
+    with _TIME_SYNC_LOCK:
+        _TIME_SYNC_STATE["offset_sec"] = new_offset if synced else 0.0
+        _TIME_SYNC_STATE["synced_monotonic"] = time.monotonic()
+        _TIME_SYNC_STATE["source"] = "network_http_sync" if synced else "system_clock"
+        _TIME_SYNC_STATE["synced_from"] = new_host
+        return dict(_TIME_SYNC_STATE)
+
+
+def get_realtime_info(force_sync: bool = False) -> Dict[str, Any]:
+    """Trả về thông tin thời gian thực tế chuẩn theo múi giờ Việt Nam (UTC+7)."""
+    state = sync_network_time(force=force_sync)
+    now_utc = datetime.fromtimestamp(time.time() + state["offset_sec"], tz=timezone.utc)
+    now_vn = now_utc.astimezone(VN_TZ)
+    weekday_vi = _WEEKDAYS_VI[now_vn.weekday()]
+    date_vi = now_vn.strftime("%d/%m/%Y")
+    time_hms = now_vn.strftime("%H:%M:%S")
+    return {
+        "iso": now_vn.isoformat(timespec="seconds"),
+        "epoch_ms": int(now_utc.timestamp() * 1000),
+        "date_iso": now_vn.strftime("%Y-%m-%d"),
+        "date_vi": date_vi,
+        "time_hms": time_hms,
+        "weekday_vi": weekday_vi,
+        "formatted_vi": f"{weekday_vi}, {date_vi} {time_hms} (UTC+7)",
+        "year": int(now_vn.year),
+        "timezone": "Asia/Ho_Chi_Minh (UTC+7)",
+        "source": state["source"],
+        "synced_from": state["synced_from"],
+    }
+
+
 class CreditRiskEngine:
     """Quản lý mô hình học máy, giải thích SHAP/LIME và mô phỏng What-If."""
 
-    def __init__(self, root_dir: Path):
-        self.root_dir = root_dir
-        self.data_path = root_dir / "data" / "german_credit.csv"
-        self.output_dir = root_dir / "outputs"
-        self.output_dir.mkdir(exist_ok=True)
+    def __init__(self, root_dir: Path, writable_dir: Optional[Path] = None):
+        self.root_dir = Path(root_dir)
+        self.writable_dir = Path(writable_dir) if writable_dir is not None else self.root_dir
+
+        writable_data_path = self.writable_dir / "data" / "german_credit.csv"
+        bundled_data_path = self.root_dir / "data" / "german_credit.csv"
+        self.data_path = writable_data_path if writable_data_path.exists() else bundled_data_path
+
+        bundled_outputs = self.root_dir / "outputs"
+        writable_outputs = self.writable_dir / "outputs"
+        if (bundled_outputs / "08_shap_beeswarm.png").exists():
+            self.output_dir = bundled_outputs
+        elif (writable_outputs / "08_shap_beeswarm.png").exists():
+            self.output_dir = writable_outputs
+        else:
+            self.output_dir = writable_outputs
+            self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self.df, self.X, self.y, self.num_cols, self.cat_cols = load_and_prepare_data(
             self.data_path
@@ -182,14 +280,33 @@ class CreditRiskEngine:
         self.feature_names_map: Dict[str, List[str]] = {}
         self._init_explainers()
         self._compute_global_summary()
+        sync_network_time()
         self.applicant_profiles: Dict[int, Dict[str, str]] = self._build_applicant_profiles()
 
         self.llm_api_key: str = ""
-        self.llm_base_url: str = "https://api.x.ai/v1"
-        self.llm_model: str = "grok-4.3"
+        self.llm_base_url: str = self._DEFAULT_GEMINI_BASE_URL
+        self.llm_model: str = self._DEFAULT_GEMINI_MODEL
         self.use_external_llm: bool = True
         self.llm_last_error: Optional[str] = None
+        self.llm_config_paths: List[str] = []
         self._load_env_config()
+
+    _DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+    _DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+    _PREFERRED_GEMINI_MODELS = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.8-flash",
+        "gemini-flash-latest",
+    ]
+    _LEGACY_GEMINI_MODELS = {
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-1.5-flash",
+        "gemini-1.5-pro",
+        "gemini-pro",
+    }
 
     # Các model Grok đời cũ đã ngừng hỗ trợ trên API xAI -> tự chuyển sang model hiện hành
     _LEGACY_GROK_MODELS = {
@@ -212,50 +329,166 @@ class CreditRiskEngine:
             value = value[1:-1].strip()
         return value
 
+    def _is_gemini_base_url(self) -> bool:
+        return "generativelanguage.googleapis.com" in self.llm_base_url.lower()
+
     def _is_xai_base_url(self) -> bool:
         host = self.llm_base_url.lower()
         return "api.x.ai" in host or "api.grok.com" in host
 
-    def _load_env_config(self):
-        """Đọc cấu hình API mở từ biến môi trường hoặc tệp .env (không lưu cứng trong code)."""
-        env_path = self.root_dir / ".env"
-        if env_path.exists():
-            for line in env_path.read_text(encoding="utf-8").splitlines():
+    def _provider_display_name(self) -> str:
+        host = self.llm_base_url.lower()
+        if self._is_gemini_base_url():
+            return "Google Gemini"
+        if self._is_xai_base_url():
+            return "xAI Grok"
+        if "api.groq.com" in host:
+            return "Groq"
+        if "openrouter.ai" in host:
+            return "OpenRouter"
+        if "localhost" in host or "127.0.0.1" in host:
+            return "Ollama Local"
+        return "OpenAI-Compatible API"
+
+    def _get_user_env_path(self) -> Path:
+        """Đường dẫn tệp cấu hình bền vững theo tài khoản người dùng (%APPDATA%\\CreditXAI\\.env)."""
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "CreditXAI" / ".env"
+        return Path.home() / ".creditxai" / ".env"
+
+    @classmethod
+    def _read_env_file(cls, path: Path) -> Dict[str, str]:
+        """Đọc các cặp KEY=VALUE từ tệp .env (bỏ qua dòng trống và chú thích)."""
+        values: Dict[str, str] = {}
+        try:
+            if not path.exists():
+                return values
+            for line in path.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), self._clean_env_value(v))
-        self.llm_api_key = self._clean_env_value(os.environ.get("XAI_API_KEY", ""))
-        self.llm_base_url = self._clean_env_value(
-            os.environ.get("XAI_BASE_URL", "https://api.x.ai/v1")
-        ).rstrip("/") or "https://api.x.ai/v1"
-        self.llm_model = self._clean_env_value(os.environ.get("XAI_MODEL", "grok-4.3")) or "grok-4.3"
-        if self._is_xai_base_url() and self.llm_model in self._LEGACY_GROK_MODELS:
+                key = k.strip()
+                if key:
+                    values[key] = cls._clean_env_value(v)
+        except OSError:
+            return {}
+        return values
+
+    @staticmethod
+    def _write_env_file(path: Path, managed: Dict[str, str]) -> bool:
+        """Ghi đè các khóa được quản lý vào tệp .env, giữ nguyên các khóa khác."""
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            kept: List[str] = []
+            if path.exists():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith("#") and "=" in stripped:
+                        if stripped.split("=", 1)[0].strip() in managed:
+                            continue
+                    kept.append(line)
+            while kept and not kept[-1].strip():
+                kept.pop()
+            if kept:
+                kept.append("")
+            kept.extend(f"{key}={value}" for key, value in managed.items())
+            path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+            return True
+        except OSError:
+            return False
+
+    def _load_env_config(self):
+        """Đọc cấu hình API đa tầng (local .env -> %APPDATA%\\CreditXAI\\.env -> bundled .env) và tự động lưu."""
+        local_env = self.writable_dir / ".env"
+        user_env = self._get_user_env_path()
+        bundled_env = self.root_dir / ".env"
+
+        ordered_paths: List[Path] = []
+        for p in (local_env, user_env, bundled_env):
+            try:
+                resolved = p.resolve()
+            except OSError:
+                resolved = p
+            if resolved not in [x[0] for x in ordered_paths]:
+                ordered_paths.append((resolved, p))  # type: ignore[arg-type]
+
+        merged: Dict[str, str] = {}
+        layer_maps: List[Tuple[Path, Dict[str, str]]] = []
+        for _, p in ordered_paths:
+            parsed = self._read_env_file(p)
+            layer_maps.append((p, parsed))
+            for k, v in parsed.items():
+                if k not in merged or (not merged[k] and v):
+                    merged[k] = v
+
+        # Đồng bộ biến môi trường hệ thống: chỉ điền nếu chưa có hoặc đang rỗng
+        for k, v in merged.items():
+            if not self._clean_env_value(os.environ.get(k, "")) and v:
+                os.environ[k] = v
+
+        self.llm_api_key = self._clean_env_value(
+            os.environ.get("XAI_API_KEY")
+            or os.environ.get("GEMINI_API_KEY")
+            or merged.get("XAI_API_KEY")
+            or merged.get("GEMINI_API_KEY", "")
+        )
+        self.llm_base_url = (
+            self._clean_env_value(
+                os.environ.get("XAI_BASE_URL") or merged.get("XAI_BASE_URL") or self._DEFAULT_GEMINI_BASE_URL
+            ).rstrip("/")
+            or self._DEFAULT_GEMINI_BASE_URL
+        )
+        self.llm_model = (
+            self._clean_env_value(
+                os.environ.get("XAI_MODEL") or merged.get("XAI_MODEL") or self._DEFAULT_GEMINI_MODEL
+            )
+            or self._DEFAULT_GEMINI_MODEL
+        )
+        if self._is_gemini_base_url() and self.llm_model in self._LEGACY_GEMINI_MODELS:
+            self.llm_model = self._DEFAULT_GEMINI_MODEL
+        elif self._is_xai_base_url() and self.llm_model in self._LEGACY_GROK_MODELS:
             self.llm_model = "grok-4.3"
 
+        self.llm_config_paths = []
+        user_data = self._read_env_file(user_env)
+        local_data = self._read_env_file(local_env)
+        if self.llm_api_key:
+            need_user_save = (not user_env.exists()) or (user_data.get("XAI_API_KEY", "") != self.llm_api_key)
+            need_local_save = (not local_env.exists()) or (local_data.get("XAI_API_KEY", "") != self.llm_api_key)
+            if need_user_save or need_local_save:
+                self._save_env_config()
+            else:
+                if user_env.exists():
+                    self.llm_config_paths.append(str(user_env))
+                if local_env.exists() and str(local_env) != str(user_env):
+                    self.llm_config_paths.append(str(local_env))
+
     def _save_env_config(self):
-        """Ghi cấu hình API hiện tại xuống .env để 'Lưu & Kiểm tra kết nối' có hiệu lực sau khi khởi động lại."""
-        env_path = self.root_dir / ".env"
+        """Tự động ghi cấu hình API vào %APPDATA%\\CreditXAI\\.env (chính) và .env cạnh ứng dụng (best-effort)."""
         managed = {
             "XAI_API_KEY": self.llm_api_key,
             "XAI_BASE_URL": self.llm_base_url,
             "XAI_MODEL": self.llm_model,
         }
-        kept: List[str] = []
-        if env_path.exists():
-            for line in env_path.read_text(encoding="utf-8").splitlines():
-                stripped = line.strip()
-                if stripped and not stripped.startswith("#") and "=" in stripped:
-                    if stripped.split("=", 1)[0].strip() in managed:
-                        continue
-                kept.append(line)
-        while kept and not kept[-1].strip():
-            kept.pop()
-        if kept:
-            kept.append("")
-        kept.extend(f"{key}={value}" for key, value in managed.items())
-        env_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        user_env = self._get_user_env_path()
+        local_env = self.writable_dir / ".env"
+
+        saved_paths: List[str] = []
+        seen_resolved = set()
+        for target in (user_env, local_env):
+            try:
+                resolved = target.resolve()
+            except OSError:
+                resolved = target
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+            if self._write_env_file(target, managed):
+                saved_paths.append(str(target))
+
+        self.llm_config_paths = saved_paths
         for key, value in managed.items():
             os.environ[key] = value
 
@@ -268,18 +501,30 @@ class CreditRiskEngine:
             "masked_key": masked,
             "base_url": self.llm_base_url,
             "model": self.llm_model,
+            "provider": self._provider_display_name(),
+            "is_gemini": self._is_gemini_base_url(),
             "enabled": self.use_external_llm,
             "last_error": self.llm_last_error,
+            "auto_saved": bool(key and self.llm_config_paths),
+            "saved_paths": list(self.llm_config_paths),
+            "primary_config_path": str(self._get_user_env_path()),
         }
 
     def _parse_http_error_vi(self, code: int, body: str) -> str:
         """Chuyển lỗi JSON từ API ngoài thành thông báo tiếng Việt gọn, chuyên nghiệp."""
         lower = body.lower()
+        if code == 503:
+            return "Máy chủ AI đang quá tải tạm thời (HTTP 503). Hệ thống sẽ tự chuyển sang model dự phòng hoặc XAI Nội bộ."
+        if code == 403 and self._is_gemini_base_url():
+            return (
+                "API key Google Gemini bị từ chối hoặc chưa bật Generative Language API (HTTP 403). "
+                "Kiểm tra lại quyền key trong Google AI Studio."
+            )
         if code == 403 and any(k in lower for k in ["credit", "spending limit", "quota", "billing"]):
             return (
                 "Tài khoản xAI/nhà cung cấp đã hết credit hoặc chạm hạn mức chi tiêu tháng (HTTP 403). "
                 "Nạp credit hoặc tăng hạn mức tại console.x.ai → Billing → Credits, "
-                "hoặc đổi sang nhà cung cấp khác (Groq/OpenRouter/Ollama)."
+                "hoặc đổi sang nhà cung cấp khác (Google Gemini/Groq/OpenRouter/Ollama)."
             )
         if code == 403:
             return "API từ chối truy cập (HTTP 403). Kiểm tra quyền của API key hoặc hạn mức tài khoản."
@@ -294,6 +539,11 @@ class CreditRiskEngine:
             return (
                 f"Model '{self.llm_model}' không tồn tại hoặc đã ngừng hỗ trợ (HTTP {code}). "
                 "Hãy chọn model mới hơn trong Cấu hình API."
+            )
+        if code == 429 and self._is_gemini_base_url():
+            return (
+                "API Gemini vượt quá hạn mức gọi hiện tại (HTTP 429). "
+                "Vui lòng thử lại sau ít giây hoặc chuyển model nhẹ hơn (gemini-3.5-flash-lite)."
             )
         if code == 429:
             return "API vượt quá giới hạn tốc độ gọi (HTTP 429)"
@@ -310,7 +560,17 @@ class CreditRiskEngine:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
-            return [str(m["id"]) for m in payload.get("data", []) if m.get("id")], None
+            is_gemini = self._is_gemini_base_url()
+            models: List[str] = []
+            for m in payload.get("data", []):
+                mid = m.get("id")
+                if not mid:
+                    continue
+                mid_str = str(mid)
+                if is_gemini and mid_str.startswith("models/"):
+                    mid_str = mid_str[len("models/"):]
+                models.append(mid_str)
+            return models, None
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="ignore")
             return [], self._parse_http_error_vi(e.code, body)
@@ -318,8 +578,20 @@ class CreditRiskEngine:
             return [], f"Lỗi kết nối: {e}"
 
     def _pick_available_model(self, available: List[str]) -> Optional[str]:
-        """Chọn model chat Grok khả dụng khi model đã cấu hình bị ngừng hỗ trợ."""
-        if not available or not self._is_xai_base_url():
+        """Chọn model chat khả dụng khi model đã cấu hình bị ngừng hỗ trợ."""
+        if not available:
+            return None
+        if self._is_gemini_base_url():
+            for preferred in self._PREFERRED_GEMINI_MODELS:
+                if preferred in available:
+                    return preferred
+            skip_keys = ("image", "audio", "tts", "embed", "imagen", "veo", "robotics", "whisper")
+            for model_id in available:
+                low = model_id.lower()
+                if low.startswith("gemini-") and not any(k in low for k in skip_keys):
+                    return model_id
+            return None
+        if not self._is_xai_base_url():
             return None
         for preferred in self._PREFERRED_GROK_MODELS:
             if preferred in available:
@@ -343,9 +615,14 @@ class CreditRiskEngine:
         )
 
     def set_llm_config(
-        self, api_key: Optional[str], base_url: Optional[str], model: Optional[str], enabled: bool = True
+        self,
+        api_key: Optional[str],
+        base_url: Optional[str],
+        model: Optional[str],
+        enabled: bool = True,
+        test_connection: bool = True,
     ) -> Dict[str, Any]:
-        """Cập nhật cấu hình OpenAI-compatible API, kiểm tra kết nối /models và lưu vào .env."""
+        """Cập nhật cấu hình OpenAI-compatible API, tự động lưu bền vững và tùy chọn kiểm tra /models."""
         save_needed = False
         if api_key is not None and api_key.strip():
             self.llm_api_key = api_key.strip()
@@ -358,18 +635,37 @@ class CreditRiskEngine:
             save_needed = True
         self.use_external_llm = bool(enabled)
 
+        saved = False
+        if save_needed or (self.llm_api_key and not self.llm_config_paths):
+            self._save_env_config()
+            saved = bool(self.llm_config_paths)
+
+        if not test_connection:
+            msg = (
+                "Đã tự động lưu API key & cấu hình."
+                if self.llm_api_key
+                else "Đã tự động lưu cấu hình."
+            )
+            return {
+                **self.get_llm_status(),
+                "saved": saved,
+                "test_ok": bool(self.llm_api_key),
+                "test_message": msg,
+            }
+
         test_ok = False
         test_msg = "Chưa nhập API key"
         if self.llm_api_key:
             avail, list_err = self._list_models(timeout=10)
             if list_err:
-                test_msg = list_err
+                test_msg = f"{list_err} (Đã tự động lưu cấu hình.)" if saved else list_err
                 self.llm_last_error = list_err
             else:
                 test_ok = True
                 self.llm_last_error = None
                 shown = avail[:8]
-                test_msg = f"Kết nối thành công! Models sẵn có: {', '.join(shown) if shown else self.llm_model}"
+                save_note = " (Đã tự động lưu bền vững.)" if saved else ""
+                test_msg = f"Kết nối thành công! Models sẵn có: {', '.join(shown) if shown else self.llm_model}{save_note}"
                 if avail and self.llm_model not in avail:
                     suggestion = self._pick_available_model(avail)
                     if suggestion:
@@ -378,14 +674,15 @@ class CreditRiskEngine:
                             f"nên dùng '{suggestion}'."
                         )
 
-        if save_needed:
-            self._save_env_config()
-        return {**self.get_llm_status(), "test_ok": test_ok, "test_message": test_msg}
+        return {**self.get_llm_status(), "saved": saved, "test_ok": test_ok, "test_message": test_msg}
 
     def retrain_from_openml(self) -> Dict[str, Any]:
         """Tải dữ liệu mới nhất từ OpenML Open API (credit-g) và huấn luyện lại toàn bộ 4 mô hình."""
         data = fetch_openml("credit-g", version=1, as_frame=True)
         df_new = data.frame
+        target_data_dir = self.writable_dir / "data"
+        target_data_dir.mkdir(parents=True, exist_ok=True)
+        self.data_path = target_data_dir / "german_credit.csv"
         df_new.to_csv(self.data_path, index=False)
 
         self.df, self.X, self.y, self.num_cols, self.cat_cols = load_and_prepare_data(self.data_path)
@@ -435,6 +732,8 @@ class CreditRiskEngine:
         """Tạo hồ sơ định danh khách hàng đồng bộ theo row_id (chỉ hiển thị nghiệp vụ, không đưa vào ML)."""
         profiles: Dict[int, Dict[str, str]] = {}
         rng = np.random.default_rng(RANDOM_STATE)
+        today = datetime.strptime(get_realtime_info()["date_iso"], "%Y-%m-%d").date()
+        current_year = today.year
         for idx in self.df.index:
             row = self.df.loc[idx]
             is_female = "female" in str(row["personal_status"]).lower()
@@ -445,7 +744,7 @@ class CreditRiskEngine:
                 else _MALE_GIVEN[int(rng.integers(0, len(_MALE_GIVEN)))]
             )
             full_name = f"{surname} {given}"
-            birth_year = max(1950, min(2007, 2026 - int(row["age"])))
+            birth_year = max(1950, min(current_year - 18, current_year - int(row["age"])))
             prov = f"{int(rng.integers(1, 96)):03d}"
             g_digit = ("2" if is_female else "1") if birth_year < 2000 else ("4" if is_female else "3")
             cccd = f"{prov}{g_digit}{birth_year % 100:02d}{int(idx):04d}{int(rng.integers(10, 99))}"
@@ -453,8 +752,7 @@ class CreditRiskEngine:
             phone = f"{phone_prefix}{int(rng.integers(100, 999))}{int(idx):04d}"[:10]
             email = f"{_ascii_slug(full_name)}.{int(idx)}@gmail.com"
             address = _ADDRESSES[int(rng.integers(0, len(_ADDRESSES)))]
-            month = int(rng.integers(8, 13))
-            day = int(rng.integers(1, 28))
+            sub_date = today - timedelta(days=int(rng.integers(0, 121)))
             profiles[int(idx)] = {
                 "application_code": f"HS-{int(idx):04d}",
                 "full_name": full_name,
@@ -462,7 +760,7 @@ class CreditRiskEngine:
                 "phone": phone,
                 "email": email,
                 "address": address,
-                "submitted_date": f"2026-{month:02d}-{day:02d}",
+                "submitted_date": sub_date.strftime("%Y-%m-%d"),
             }
         return profiles
 
@@ -825,6 +1123,8 @@ class CreditRiskEngine:
                 "good_count": int((self.y == 0).sum()),
                 "bad_count": int((self.y == 1).sum()),
             },
+            "server_time": get_realtime_info(),
+            "llm_status": self.get_llm_status(),
         }
 
     def get_random_test_sample(self) -> Dict[str, Any]:
@@ -882,7 +1182,7 @@ class CreditRiskEngine:
                     "phone": _cell("phone"),
                     "email": _cell("email"),
                     "address": _cell("address"),
-                    "submitted_date": _cell("submitted_date", "2026-12-01"),
+                    "submitted_date": _cell("submitted_date", get_realtime_info()["date_iso"]),
                 }
             else:
                 prof = self.applicant_profiles.get(
@@ -894,7 +1194,7 @@ class CreditRiskEngine:
                         "phone": str(work_df.iloc[i].get("phone", "-")),
                         "email": str(work_df.iloc[i].get("email", "-")),
                         "address": str(work_df.iloc[i].get("address", "-")),
-                        "submitted_date": str(work_df.iloc[i].get("submitted_date", "2026-12-01")),
+                        "submitted_date": str(work_df.iloc[i].get("submitted_date", get_realtime_info()["date_iso"])),
                     },
                 )
             rows.append(
@@ -975,9 +1275,23 @@ class CreditRiskEngine:
         model_name: str,
         profile: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[str], Optional[str]]:
-        """Gọi OpenAI-compatible API (xAI Grok / Groq / OpenRouter / Ollama) kèm ngữ cảnh SHAP/LIME & hồ sơ khách hàng thật."""
+        """Gọi OpenAI-compatible API (Google Gemini / xAI Grok / Groq / OpenRouter / Ollama) kèm ngữ cảnh thời gian thực, danh mục và SHAP/LIME."""
         if not (self.use_external_llm and self.llm_api_key):
             return None, None
+
+        rt = get_realtime_info()
+        pipe_cur = self.fitted_pipelines[model_name]
+        all_probs = pipe_cur.predict_proba(self.X)[:, 1]
+        approved_cnt = int((all_probs < 0.35).sum())
+        review_cnt = int(((all_probs >= 0.35) & (all_probs < 0.50)).sum())
+        rejected_cnt = int((all_probs >= 0.50).sum())
+        total_cnt = int(len(self.df))
+        actual_good_cnt = int((self.y == 0).sum())
+        actual_bad_cnt = int((self.y == 1).sum())
+        top_perm_summary = "\n".join(
+            f"- {p_item['label_vi']} ({p_item['feature']}): giảm ROC-AUC={p_item['importance']:.4f}"
+            for p_item in self.perm_table[:5]
+        )
 
         p = profile or {}
         default_row = self.X_test.iloc[0].to_dict()
@@ -1015,17 +1329,32 @@ class CreditRiskEngine:
             for r in self.results_df.to_dict(orient="records")
         )
 
+        role_header = (
+            "Bạn là Trợ lý AI Quản trị & Thẩm định Tín dụng CreditXAI (do Google Gemini phụ trách), "
+            if self._is_gemini_base_url()
+            else f"Bạn là Trợ lý AI Quản trị & Thẩm định Tín dụng CreditXAI ({self._provider_display_name()}), "
+        )
         system_prompt = (
-            "Bạn là Trợ lý Chatbot XAI chuyên thẩm định rủi ro tín dụng ngân hàng, trả lời bằng tiếng Việt, ngắn gọn, "
-            "chính xác và CHỈ sử dụng các thông tin, số liệu thật được cung cấp dưới đây "
-            "(tuyệt đối không bịa số, tên, CCCD, SĐT, địa chỉ hay email).\n"
+            role_header
+            + "trả lời bằng tiếng Việt, ngắn gọn, chính xác, chuyên nghiệp và CHỈ sử dụng các thông tin, số liệu thật "
+            "được cung cấp dưới đây (tuyệt đối không bịa số, tên, CCCD, SĐT, địa chỉ, email hay ngày giờ).\n"
             "Quy tắc bắt buộc:\n"
-            "1. Khi người dùng hỏi về người nộp hồ sơ / thông tin khách hàng / hồ sơ hiện tại, hãy trích đúng thông tin ở mục "
+            "1. Khi người dùng hỏi ngày/giờ hiện tại, hôm nay, năm hiện tại hoặc thông tin thời gian thực, hãy trích chính xác "
+            "từ mục 'THỜI GIAN THỰC TẾ HIỆN TẠI (ĐÃ ĐỒNG BỘ)'.\n"
+            "2. Khi người dùng hỏi về người nộp hồ sơ / thông tin khách hàng / hồ sơ hiện tại, hãy trích đúng thông tin ở mục "
             "'THÔNG TIN NGƯỜI NỘP HỒ SƠ HIỆN TẠI' (kèm kết quả thẩm định nếu phù hợp). Không được trả lời là không có thông tin.\n"
-            "2. Khi người dùng hỏi danh sách / nhiều hồ sơ ngoài hồ sơ hiện tại, hãy nói rõ ngữ cảnh hiện tại chỉ có dữ liệu của "
-            "một hồ sơ và gợi ý người dùng hỏi 'Danh sách hồ sơ được phê duyệt', 'Danh sách hồ sơ bị từ chối' hoặc "
-            "'Thống kê hồ sơ phê duyệt và từ chối' để hệ thống truy vấn toàn bộ 1.000 hồ sơ; không tự bịa danh sách.\n"
-            "3. Trả lời có cấu trúc ngắn gọn (gạch đầu dòng/bảng khi cần), nêu rõ P(bad), điểm tín dụng và các yếu tố SHAP/LIME liên quan.\n\n"
+            "3. Khi người dùng hỏi danh sách chi tiết nhiều hồ sơ ngoài hồ sơ hiện tại, hãy nêu số liệu tổng quan chính xác từ mục "
+            "'TỔNG QUAN DANH MỤC' và gợi ý hỏi 'Danh sách hồ sơ được phê duyệt', 'Danh sách hồ sơ bị từ chối' hoặc "
+            "'Thống kê hồ sơ phê duyệt và từ chối' để hệ thống xuất bảng đầy đủ; không tự bịa danh sách.\n"
+            "4. Trả lời có cấu trúc rõ ràng (gạch đầu dòng/bảng khi cần), nêu rõ P(bad), điểm tín dụng và các yếu tố SHAP/LIME liên quan.\n\n"
+            "THỜI GIAN THỰC TẾ HIỆN TẠI (ĐÃ ĐỒNG BỘ):\n"
+            f"- Thời gian Việt Nam: {rt['formatted_vi']}\n"
+            f"- Ngày chuẩn ISO: {rt['date_iso']} | Múi giờ: {rt['timezone']}\n"
+            f"- Nguồn đồng bộ: {rt['source']} ({rt['synced_from']})\n\n"
+            f"TỔNG QUAN DANH MỤC ({total_cnt} hồ sơ - German Credit, mô hình {model_name}):\n"
+            f"- Nhãn thực tế: {actual_good_cnt} Tốt ({actual_good_cnt/total_cnt:.1%}) | {actual_bad_cnt} Nợ xấu ({actual_bad_cnt/total_cnt:.1%})\n"
+            f"- Dự đoán mô hình {model_name}: {approved_cnt} Phê duyệt (<35%) | {review_cnt} Cần thẩm định (35–50%) | {rejected_cnt} Từ chối (>=50%)\n"
+            f"- Top 5 yếu tố quan trọng toàn cục (Permutation Importance):\n{top_perm_summary}\n\n"
             f"Mô hình đang chọn: {model_name}\n"
             f"Kết quả hồ sơ hiện tại: Quyết định={base_res['decision']}, Mức rủi ro={base_res['risk_level']}, "
             f"P(bad)={base_res['prob_bad']:.2%}, Điểm tín dụng={base_res['credit_score']}/850, Nền={base_res['base_prob']:.1%}\n\n"
@@ -1034,9 +1363,10 @@ class CreditRiskEngine:
             f"Top đóng góp SHAP:\n{shap_summary}\n\n"
             f"Top điều kiện LIME:\n{lime_summary}\n\n"
             f"Mô phỏng What-If:\n{wf_summary}\n\n"
-            f"Bảng so sánh 4 mô hình (German Credit - 1000 hồ sơ):\n{bench_summary}"
+            f"Bảng so sánh 4 mô hình (German Credit - {total_cnt} hồ sơ):\n{bench_summary}"
         )
 
+        is_gemini = self._is_gemini_base_url()
         payload: Dict[str, Any] = {
             "model": self.llm_model,
             "messages": [
@@ -1044,7 +1374,7 @@ class CreditRiskEngine:
                 {"role": "user", "content": user_msg},
             ],
             "temperature": 0.2,
-            "max_tokens": 550,
+            "max_tokens": 1400 if is_gemini else 700,
         }
         # Tối ưu reasoning theo nhà cung cấp để phản hồi nhanh và không bị cắt vì max_tokens
         if self._is_xai_base_url():
@@ -1058,7 +1388,29 @@ class CreditRiskEngine:
 
         content, err, code, err_body = self._openai_chat_completion(payload)
 
-        # Model cũ/ngừng hỗ trợ: tự dò model chat khả dụng rồi thử lại 1 lần
+        # Gemini: tự thử model dự phòng khi gặp 404/429/503 hoặc nội dung rỗng
+        if not content and is_gemini:
+            should_retry = (
+                self._is_model_not_found_error(code, err_body)
+                or code in (429, 503)
+                or (err == "API trả về nội dung rỗng")
+            )
+            if should_retry:
+                orig_model = self.llm_model
+                permanent_404 = self._is_model_not_found_error(code, err_body)
+                candidates = [m for m in self._PREFERRED_GEMINI_MODELS if m != orig_model][:2]
+                for fb_model in candidates:
+                    payload["model"] = fb_model
+                    fb_content, fb_err, fb_code, fb_body = self._openai_chat_completion(payload)
+                    if fb_content:
+                        self.llm_model = fb_model
+                        if permanent_404:
+                            self._save_env_config()
+                        self.llm_last_error = None
+                        return fb_content, None
+                    err, code, err_body = fb_err, fb_code, fb_body
+
+        # xAI Grok model cũ/ngừng hỗ trợ: tự dò model chat khả dụng rồi thử lại 1 lần
         if err and self._is_model_not_found_error(code, err_body) and self._is_xai_base_url():
             avail, _ = self._list_models(timeout=8)
             fallback = self._pick_available_model(avail)
@@ -1437,7 +1789,18 @@ class CreditRiskEngine:
         self, msg_l: str, base_res: Dict[str, Any], model_name: str, profile: Optional[Dict[str, Any]] = None
     ) -> Tuple[str, List[int]]:
         """Bộ trả lời XAI nội bộ thông minh: truy vấn dữ liệu, kiến thức đề tài và giải thích cục bộ."""
-        # 0. Hỏi thông tin người nộp của hồ sơ hiện tại
+        # 0. Hỏi thời gian thực tế hiện tại (fallback nội bộ)
+        if any(k in msg_l for k in ["hôm nay", "ngày mấy", "mấy giờ", "thời gian hiện tại", "bây giờ là", "năm nào", "thời gian thực"]):
+            rt = get_realtime_info()
+            return (
+                f"**Thời gian thực tế hiện tại (đã đồng bộ):**\n"
+                f"- **{rt['formatted_vi']}**\n"
+                f"- Ngày ISO: `{rt['date_iso']}` | Múi giờ: `{rt['timezone']}`\n"
+                f"- Nguồn đồng bộ: `{rt['source']}` ({rt['synced_from']})",
+                [],
+            )
+
+        # 0a. Hỏi thông tin người nộp của hồ sơ hiện tại
         if self._is_profile_question(msg_l):
             return self._profile_info_reply(base_res, model_name, profile), []
 
@@ -1734,15 +2097,22 @@ class CreditRiskEngine:
                 "source": "Truy vấn Dữ liệu & Mô hình",
             }
 
-        # Thử gọi API mở (xAI Grok / OpenRouter / Groq / Ollama) nếu đã bật và có key
+        # Thử gọi API mở (ưu tiên Google Gemini / xAI Grok / OpenRouter / Groq / Ollama) nếu đã bật và có key
+        active_model_before = self.llm_model
         api_reply, api_err = self._call_open_llm_api(msg, base_res, applicant, model_name, profile=profile)
         if api_reply:
+            used_model = self.llm_model or active_model_before
+            src_label = (
+                f"Gemini Manager ({used_model})"
+                if self._is_gemini_base_url()
+                else f"Open API ({used_model})"
+            )
             return {
                 "reply": api_reply,
                 "suggestions": suggestions,
                 "switched_model": switched_model,
                 "loaded_sample": loaded_sample,
-                "source": f"Open API ({self.llm_model})",
+                "source": src_label,
             }
 
         # Fallback về bộ giải thích nội bộ nếu không dùng API ngoài hoặc API gặp lỗi (vd 403 hết credit)
